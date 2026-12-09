@@ -41,7 +41,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "key-remap"
+name = "key-bind"
 version = "0.1.0"
 dependencies = [
  "objc2",

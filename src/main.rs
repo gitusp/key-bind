@@ -4,10 +4,10 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use key_remap::config::{self, LoadError};
-use key_remap::macos;
+use key_bind::config::{self, LoadError};
+use key_bind::macos;
 
-const USAGE: &str = "usage: key-remap [--help | --version]";
+const USAGE: &str = "usage: key-bind [--help | --version]";
 
 const EXAMPLE: &str = r#"[[rules]]
 from = "ctrl+h"
@@ -31,11 +31,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [arg] if arg == "--version" => {
-            println!("key-remap {}", env!("CARGO_PKG_VERSION"));
+            println!("key-bind {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         [arg] | [_, arg, ..] => {
-            eprintln!("key-remap: unexpected argument {arg:?}\n{USAGE}");
+            eprintln!("key-bind: unexpected argument {arg:?}\n{USAGE}");
             ExitCode::from(2)
         }
     }
@@ -54,14 +54,14 @@ fn help() -> String {
         |path| path.display().to_string(),
     );
     format!(
-        "key-remap {version}
-Remaps keys on macOS with rules from a TOML file.
+        "key-bind {version}
+Remaps keys and places windows on macOS with rules from a TOML file.
 
 {USAGE}
 
 Config file: {path}
-It is $XDG_CONFIG_HOME/key-remap/config.toml, or ~/.config/key-remap/config.toml
-when XDG_CONFIG_HOME is not set. key-remap reloads the file on the next key press
+It is $XDG_CONFIG_HOME/key-bind/config.toml, or ~/.config/key-bind/config.toml
+when XDG_CONFIG_HOME is not set. key-bind reloads the file on the next key press
 after you save it.
 
 Example:
@@ -73,7 +73,7 @@ Example:
 
 fn run() -> ExitCode {
     let Some(path) = config_path() else {
-        eprintln!("key-remap: cannot find the config file, because HOME is not set");
+        eprintln!("key-bind: cannot find the config file, because HOME is not set");
         return ExitCode::FAILURE;
     };
     let modified = config::modified(&path);
@@ -81,13 +81,13 @@ fn run() -> ExitCode {
         Ok(rules) => rules,
         Err(LoadError::Read(err)) if err.kind() == ErrorKind::NotFound => {
             eprintln!(
-                "key-remap: no config file at {}\nCreate it with rules like these:\n\n{EXAMPLE}",
+                "key-bind: no config file at {}\nCreate it with rules like these:\n\n{EXAMPLE}",
                 path.display()
             );
             return ExitCode::FAILURE;
         }
         Err(err) => {
-            eprintln!("key-remap: {}: {err}", path.display());
+            eprintln!("key-bind: {}: {err}", path.display());
             return ExitCode::FAILURE;
         }
     };

@@ -112,7 +112,7 @@ pub fn config_path(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Opt
         Some(xdg) if xdg.is_absolute() => xdg.to_path_buf(),
         _ => Path::new(home.filter(|home| !home.is_empty())?).join(".config"),
     };
-    Some(base.join("key-remap").join("config.toml"))
+    Some(base.join("key-bind").join("config.toml"))
 }
 
 #[cfg(test)]
@@ -261,7 +261,7 @@ place = "left"
 
     #[test]
     fn load_reports_a_missing_file_as_not_found() {
-        let err = load(Path::new("/nonexistent/key-remap/config.toml")).unwrap_err();
+        let err = load(Path::new("/nonexistent/key-bind/config.toml")).unwrap_err();
         assert!(matches!(err, LoadError::Read(e) if e.kind() == io::ErrorKind::NotFound));
     }
 
@@ -273,13 +273,13 @@ place = "left"
     fn config_path_prefers_absolute_xdg_config_home() {
         assert_eq!(
             path(Some("/xdg"), Some("/home/u")),
-            Some(PathBuf::from("/xdg/key-remap/config.toml"))
+            Some(PathBuf::from("/xdg/key-bind/config.toml"))
         );
     }
 
     #[test]
     fn config_path_falls_back_to_home() {
-        let expected = Some(PathBuf::from("/home/u/.config/key-remap/config.toml"));
+        let expected = Some(PathBuf::from("/home/u/.config/key-bind/config.toml"));
         assert_eq!(path(None, Some("/home/u")), expected);
         assert_eq!(path(Some(""), Some("/home/u")), expected);
         assert_eq!(path(Some("relative/xdg"), Some("/home/u")), expected);

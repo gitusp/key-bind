@@ -1,6 +1,6 @@
 # key-remap
 
-key-remap changes what a key press sends on macOS. You write rules in a TOML file, such as "ctrl+h sends backspace" or "escape and tab trade places". A rule can apply only in some apps, or in every app except some. There is no settings window.
+key-remap changes what a key press sends on macOS. A key press can also put the frontmost window on one half of its screen, or make the window fill the screen. You write rules in a TOML file, such as "ctrl+h sends backspace", "escape and tab trade places", or "option+left puts the window on the left half". A rule can apply only in some apps, or in every app except some. There is no settings window.
 
 ## Install
 
@@ -14,7 +14,7 @@ The binary goes to `~/.cargo/bin/key-remap`.
 
 ## Grant Accessibility permission
 
-key-remap reads and rewrites key events, so it needs Accessibility permission. If the permission is missing, key-remap asks macOS to show a prompt, prints where to grant it, and exits with status 1.
+key-remap reads and rewrites key events and moves windows, so it needs Accessibility permission. If the permission is missing, key-remap asks macOS to show a prompt, prints where to grant it, and exits with status 1.
 
 Open **System Settings > Privacy & Security > Accessibility** and turn on the app that starts key-remap:
 
@@ -47,16 +47,21 @@ to = "escape"
 from = "cmd+shift+j"
 to = "page_down"
 only = ["com.apple.Safari", "org.mozilla.firefox"]
+
+[[rules]]
+from = "opt+left"
+place = "left"
 ```
 
 | Field | Required | Value |
 | --- | --- | --- |
 | `from` | yes | The key combination to catch. |
-| `to` | yes | The key combination to send instead. |
+| `to` | `to` or `place` | The key combination to send instead. |
+| `place` | `to` or `place` | Where to put the frontmost window instead of sending a key. See [Place a window](#place-a-window). |
 | `only` | no | Bundle ids. The rule applies only when one of these apps is frontmost. |
 | `except` | no | Bundle ids. The rule applies unless one of these apps is frontmost. |
 
-A rule can have `only` or `except`, but not both. Any other field is an error.
+A rule has `to` or `place`, but not both. A rule can have `only` or `except`, but not both. Any other field is an error.
 
 A key combination is zero or more modifier names, then one key name, joined by `+`. Names are lowercase. The key name comes last, for example `cmd+shift+k`, `ctrl+h`, or `escape`.
 
@@ -107,19 +112,37 @@ Key names refer to the physical position of a key on a US ANSI keyboard. On anot
 
 Left and right modifier keys are the same modifier.
 
+## Place a window
+
+A `place` rule moves and resizes the focused window of the frontmost app.
+
+| `place` | Where the window goes |
+| --- | --- |
+| `left` | The left half of the screen. |
+| `right` | The right half of the screen. |
+| `top` | The top half of the screen. |
+| `bottom` | The bottom half of the screen. |
+| `fill` | The whole screen. |
+
+The screen is the one that holds the center of the window. If no screen holds the center, the window goes to the primary display. The window does not cover the menu bar or the Dock. When the width or height is an odd number of points, the right or bottom half gets the extra point, so two halves meet with no gap.
+
+No app receives the key press that places a window. Its autorepeat and its release go to no app either. Holding the key places the window once.
+
 ## How rules match
 
-When a key goes down, key-remap looks for rules whose `from` key is that key and whose `from` modifiers are all held. Other held modifiers do not stop a match. With the rule `ctrl+h` to `backspace`, ctrl+h and option+ctrl+h both match.
+When a key goes down, key-remap looks for rules whose `from` key is that key. A `to` rule matches when all of its `from` modifiers are held. Other held modifiers do not stop a match. With the rule `ctrl+h` to `backspace`, ctrl+h and option+ctrl+h both match.
+
+A `place` rule matches only when the held modifiers are exactly its `from` modifiers. A place has no output to carry extra modifiers, so extra modifiers make a different shortcut. With the rule `opt+left` to place `left`, option+shift+left still selects a word, and command+option+left still reaches the app.
 
 The app filter must also pass. `only` passes when the frontmost app's bundle id is in the list. `except` passes when it is not in the list, or when macOS reports no frontmost app. Bundle ids must match exactly, including case.
 
 If several rules match, the rule with the most modifiers in `from` wins. If two rules have the same number, the rule that comes first in the file wins.
 
-Held modifiers that the winning rule does not name pass through to the output. With the rule `escape` to `tab`, shift+escape sends shift+tab. With `ctrl+h` to `backspace`, option+ctrl+h sends option+backspace.
+Held modifiers that the winning `to` rule does not name pass through to the output. With the rule `escape` to `tab`, shift+escape sends shift+tab. With `ctrl+h` to `backspace`, option+ctrl+h sends option+backspace.
 
 key-remap never matches its own output against the rules. Two rules that swap escape and tab therefore work together, and a key does not pass through two rules.
 
-key-remap decides what a key press sends when the key first goes down. Autorepeat repeats that decision. A key that passed through keeps passing through while it repeats, even if you press a modifier, and a remapped key keeps sending the same combination. The key release goes out as the same key as the press, even if you release a modifier first.
+key-remap decides what a key press does when the key first goes down. Autorepeat repeats that decision. A key that passed through keeps passing through while it repeats, even if you press a modifier, and a remapped key keeps sending the same combination. The key release goes out as the same key as the press, even if you release a modifier first.
 
 ## Find an app's bundle id
 
@@ -188,6 +211,8 @@ launchctl bootout gui/$(id -u)/io.github.gitusp.key-remap
 - Caps lock, fn, and the modifier keys cannot be a `from` or a `to` key.
 - Keys that are not in the name table, such as numeric keypad keys and media keys, cannot appear in a rule.
 - `only` and `except` check the app that macOS reports as frontmost when the key goes down. A panel that takes keys without making its app frontmost is matched as the frontmost app.
+- A window with a minimum size cannot shrink to a half. It keeps its minimum size.
+- A full-screen window, a window that cannot be resized, and a window of an app that does not expose its windows to Accessibility cannot be placed. key-remap writes the Accessibility error code to its log.
 
 ## Test
 

@@ -16,7 +16,11 @@ except = ["com.apple.Terminal"]
 
 [[rules]]
 from = "escape"
-to = "tab""#;
+to = "tab"
+
+[[rules]]
+from = "opt+left"
+place = "left""#;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();

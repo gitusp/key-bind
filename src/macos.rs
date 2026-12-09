@@ -12,7 +12,7 @@ use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
@@ -105,7 +105,7 @@ struct Tap {
 }
 
 impl Tap {
-    fn handle(&mut self, event_type: CGEventType, event: &CGEvent) {
+    fn handle(&mut self, event_type: CGEventType, event: &CGEvent) -> Option<CFRetained<CGEvent>> {
         match event_type {
             CGEventType::KeyDown => {
                 let key = keycode(event);
@@ -120,21 +120,16 @@ impl Tap {
                     let pressed = modifiers_from_flags(CGEvent::flags(Some(event)).0);
                     self.remapper.key_down(key, pressed, frontmost_bundle_id)
                 };
-                if let Some(combo) = combo {
-                    rewrite(event, combo);
-                }
+                replacement(event, combo?, true)
             }
-            CGEventType::KeyUp => {
-                if let Some(combo) = self.remapper.key_up(keycode(event)) {
-                    rewrite(event, combo);
-                }
-            }
+            CGEventType::KeyUp => replacement(event, self.remapper.key_up(keycode(event))?, false),
             CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
                 if let Some(port) = &self.port {
                     CGEvent::tap_enable(port, true);
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -164,14 +159,27 @@ fn keycode(event: &CGEvent) -> KeyCode {
     KeyCode::from_raw(raw as u16)
 }
 
-fn rewrite(event: &CGEvent, combo: Combo) {
+// A new event, because an event keeps the character data of the key it was created
+// for. The Dock reads that data, so escape rewritten as tab still closes the app switcher.
+fn replacement(event: &CGEvent, combo: Combo, key_down: bool) -> Option<CFRetained<CGEvent>> {
+    let source = CGEvent::new_source_from_event(Some(event))?;
+    // The source carries the event's user data but not its keyboard type, and the
+    // new event's character comes from the source's keyboard type.
+    let keyboard_type =
+        CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeyboardType);
+    CGEventSource::set_keyboard_type(Some(&source), keyboard_type as u32);
+    let sent = CGEvent::new_keyboard_event(Some(&source), combo.key.raw(), key_down)?;
     let flags = output_flags(CGEvent::flags(Some(event)).0, combo);
+    CGEvent::set_flags(Some(&sent), CGEventFlags(flags));
+    let autorepeat =
+        CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat);
     CGEvent::set_integer_value_field(
-        Some(event),
-        CGEventField::KeyboardEventKeycode,
-        combo.key.raw().into(),
+        Some(&sent),
+        CGEventField::KeyboardEventAutorepeat,
+        autorepeat,
     );
-    CGEvent::set_flags(Some(event), CGEventFlags(flags));
+    CGEvent::set_timestamp(Some(&sent), CGEvent::timestamp(Some(event)));
+    Some(sent)
 }
 
 fn frontmost_bundle_id() -> Option<String> {
@@ -193,8 +201,12 @@ unsafe extern "C-unwind" fn on_event(
     // SAFETY: the event stays valid for the duration of the callback.
     let event_ref = unsafe { event.as_ref() };
     // A panic must not unwind into CoreGraphics. The event passes through unchanged.
-    let _ = catch_unwind(AssertUnwindSafe(|| tap.handle(event_type, event_ref)));
-    event.as_ptr()
+    match catch_unwind(AssertUnwindSafe(|| tap.handle(event_type, event_ref))) {
+        // The system releases a returned new event along with the original,
+        // so ownership of the replacement passes to the system.
+        Ok(Some(sent)) => CFRetained::into_raw(sent).as_ptr(),
+        Ok(None) | Err(_) => event.as_ptr(),
+    }
 }
 
 fn is_trusted_with_prompt() -> bool {
@@ -348,9 +360,35 @@ mod tests {
         );
     }
 
+    const USER_DATA: i64 = 0x6b72_6532;
+    const JIS: i64 = 42;
+    const TIMESTAMP: u64 = 1_234_567;
+
+    // CoreGraphics attaches a character to a new key event only after the main
+    // thread has created one, and libtest runs no test on the main thread.
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static CREATE_A_KEY_EVENT_ON_THE_MAIN_THREAD: extern "C" fn() = {
+        extern "C" fn create() {
+            let _ = CGEvent::new_keyboard_event(None, 0, true);
+        }
+        create
+    };
+
     fn key_event(key: &str, down: bool, flags: u64) -> CFRetained<CGEvent> {
         let event = CGEvent::new_keyboard_event(None, combo(key).key.raw(), down).unwrap();
         CGEvent::set_flags(Some(&event), CGEventFlags(flags));
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            USER_DATA,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventKeyboardType,
+            JIS,
+        );
+        CGEvent::set_timestamp(Some(&event), TIMESTAMP);
         event
     }
 
@@ -360,8 +398,37 @@ mod tests {
         event
     }
 
-    fn read(event: &CGEvent) -> (KeyCode, u64) {
-        (keycode(event), CGEvent::flags(Some(event)).0)
+    fn read(event: &CGEvent) -> (CGEventType, KeyCode, u64) {
+        (
+            CGEvent::r#type(Some(event)),
+            keycode(event),
+            CGEvent::flags(Some(event)).0,
+        )
+    }
+
+    fn copied_fields(event: &CGEvent) -> (i64, i64, i64, u64) {
+        let field = |field| CGEvent::integer_value_field(Some(event), field);
+        (
+            field(CGEventField::KeyboardEventAutorepeat),
+            field(CGEventField::KeyboardEventKeyboardType),
+            field(CGEventField::EventSourceUserData),
+            CGEvent::timestamp(Some(event)),
+        )
+    }
+
+    fn typed(event: &CGEvent) -> String {
+        let mut text = [0; 4];
+        let mut len = 0;
+        // SAFETY: both pointers are valid, and the buffer holds the length passed.
+        unsafe {
+            CGEvent::keyboard_get_unicode_string(
+                Some(event),
+                text.len() as _,
+                &mut len,
+                text.as_mut_ptr(),
+            );
+        }
+        String::from_utf16(&text[..len as usize]).unwrap()
     }
 
     fn tap(rules: &str, config_path: PathBuf) -> Tap {
@@ -373,52 +440,75 @@ mod tests {
         }
     }
 
+    fn no_config() -> PathBuf {
+        PathBuf::from("/nonexistent/key-remap/config.toml")
+    }
+
     fn press(tap: &mut Tap, key: &str) -> KeyCode {
         let down = key_event(key, true, NON_COALESCED);
-        tap.handle(CGEventType::KeyDown, &down);
+        let sent = tap.handle(CGEventType::KeyDown, &down);
         tap.handle(CGEventType::KeyUp, &key_event(key, false, NON_COALESCED));
-        keycode(&down)
+        keycode(sent.as_deref().unwrap_or(&down))
     }
 
     #[test]
-    fn handle_rewrites_key_events_in_place() {
-        let rules = "[[rules]]\nfrom = \"ctrl+h\"\nto = \"up\"\n";
-        let mut tap = tap(rules, PathBuf::from("/nonexistent/key-remap/config.toml"));
+    fn handle_sends_a_new_event_for_a_remapped_key() {
+        let mut tap = tap("[[rules]]\nfrom = \"ctrl+h\"\nto = \"up\"\n", no_config());
+        let up = combo("up").key;
+        let shift_up = SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED;
 
         let down = key_event("h", true, CTRL | LCTL | SHIFT | RSHIFT | NON_COALESCED);
-        tap.handle(CGEventType::KeyDown, &down);
-        let shift_up = SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED;
-        assert_eq!(read(&down), (combo("up").key, shift_up));
+        let sent = tap.handle(CGEventType::KeyDown, &down).unwrap();
+        assert_eq!(read(&sent), (CGEventType::KeyDown, up, shift_up));
+        assert_eq!(copied_fields(&sent), (0, JIS, USER_DATA, TIMESTAMP));
 
         let repeat = repeat_event("h", SHIFT | RSHIFT | NON_COALESCED);
-        tap.handle(CGEventType::KeyDown, &repeat);
-        assert_eq!(read(&repeat), (combo("up").key, shift_up));
+        let sent = tap.handle(CGEventType::KeyDown, &repeat).unwrap();
+        assert_eq!(read(&sent), (CGEventType::KeyDown, up, shift_up));
+        assert_eq!(copied_fields(&sent), (1, JIS, USER_DATA, TIMESTAMP));
 
-        let up = key_event("h", false, NON_COALESCED);
-        tap.handle(CGEventType::KeyUp, &up);
-        assert_eq!(read(&up), (combo("up").key, shift_up));
+        let release = key_event("h", false, NON_COALESCED);
+        let sent = tap.handle(CGEventType::KeyUp, &release).unwrap();
+        assert_eq!(read(&sent), (CGEventType::KeyUp, up, shift_up));
+        assert_eq!(copied_fields(&sent), (0, JIS, USER_DATA, TIMESTAMP));
 
         let other = key_event("g", true, CTRL | LCTL);
-        tap.handle(CGEventType::KeyDown, &other);
-        assert_eq!(read(&other), (combo("g").key, CTRL | LCTL));
+        assert!(tap.handle(CGEventType::KeyDown, &other).is_none());
+    }
+
+    #[test]
+    fn a_remapped_key_types_the_target_keys_character() {
+        let mut tap = tap("[[rules]]\nfrom = \"escape\"\nto = \"tab\"\n", no_config());
+        let escape = key_event("escape", true, CMD | LCMD | NON_COALESCED);
+        let sent = tap.handle(CGEventType::KeyDown, &escape).unwrap();
+        assert_eq!(typed(&sent), "\t");
+    }
+
+    #[test]
+    fn a_remapped_key_is_translated_for_the_original_keyboard_type() {
+        let mut tap = tap("[[rules]]\nfrom = \"escape\"\nto = \"yen\"\n", no_config());
+        let sent = tap
+            .handle(
+                CGEventType::KeyDown,
+                &key_event("escape", true, NON_COALESCED),
+            )
+            .unwrap();
+        assert_ne!(typed(&sent), "", "the JIS-only yen key typed nothing");
     }
 
     #[test]
     fn handle_passes_autorepeat_through_when_the_first_key_down_passed_through() {
         let rules = "[[rules]]\nfrom = \"ctrl+h\"\nto = \"backspace\"\n";
-        let mut tap = tap(rules, PathBuf::from("/nonexistent/key-remap/config.toml"));
+        let mut tap = tap(rules, no_config());
 
         let down = key_event("h", true, NON_COALESCED);
-        tap.handle(CGEventType::KeyDown, &down);
-        assert_eq!(read(&down), (combo("h").key, NON_COALESCED));
+        assert!(tap.handle(CGEventType::KeyDown, &down).is_none());
 
         let repeat = repeat_event("h", CTRL | LCTL | NON_COALESCED);
-        tap.handle(CGEventType::KeyDown, &repeat);
-        assert_eq!(read(&repeat), (combo("h").key, CTRL | LCTL | NON_COALESCED));
+        assert!(tap.handle(CGEventType::KeyDown, &repeat).is_none());
 
         let up = key_event("h", false, CTRL | LCTL | NON_COALESCED);
-        tap.handle(CGEventType::KeyUp, &up);
-        assert_eq!(read(&up), (combo("h").key, CTRL | LCTL | NON_COALESCED));
+        assert!(tap.handle(CGEventType::KeyUp, &up).is_none());
     }
 
     #[test]

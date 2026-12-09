@@ -2,22 +2,30 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::SystemTime;
 
+use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
-use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
+use objc2_app_kit::{NSScreen, NSWorkspace};
+use objc2_application_services::{
+    AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
+    kAXTrustedCheckOptionPrompt,
+};
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes,
+    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, CFType, CGPoint, CGRect,
+    CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::config::{self, Rule};
+use crate::config::{self, Action, Rule};
 use crate::keys::{Combo, KeyCode, KeyKind, Modifiers};
+use crate::place::{self, Place, Rect, Screen};
 use crate::remap::Remapper;
 
 const SECONDARY_FN: u64 = CGEventFlags::MaskSecondaryFn.0;
@@ -97,39 +105,65 @@ fn output_flags(original: u64, combo: Combo) -> u64 {
     original & !replaced | modifiers | key
 }
 
+enum Outcome {
+    Pass,
+    Replace(CFRetained<CGEvent>),
+    Drop,
+}
+
+struct PlaceRequest {
+    pid: i32,
+    screens: Vec<Screen>,
+    place: Place,
+}
+
 struct Tap {
     remapper: Remapper,
     config_path: PathBuf,
     config_modified: Option<SystemTime>,
     port: Option<CFRetained<CFMachPort>>,
+    place_requests: Sender<PlaceRequest>,
 }
 
 impl Tap {
-    fn handle(&mut self, event_type: CGEventType, event: &CGEvent) -> Option<CFRetained<CGEvent>> {
-        match event_type {
+    fn handle(&mut self, event_type: CGEventType, event: &CGEvent) -> Outcome {
+        let (action, key_down) = match event_type {
             CGEventType::KeyDown => {
                 let key = keycode(event);
                 let autorepeat = CGEvent::integer_value_field(
                     Some(event),
                     CGEventField::KeyboardEventAutorepeat,
                 );
-                let combo = if autorepeat != 0 {
-                    self.remapper.key_repeat(key)
+                if autorepeat != 0 {
+                    (self.remapper.key_repeat(key), true)
                 } else {
                     self.reload_if_changed();
                     let pressed = modifiers_from_flags(CGEvent::flags(Some(event)).0);
-                    self.remapper.key_down(key, pressed, frontmost_bundle_id)
-                };
-                replacement(event, combo?, true)
+                    let action = self.remapper.key_down(key, pressed, frontmost_bundle_id);
+                    if let Some(Action::Place(place)) = action
+                        && let Some(request) = place_request(place)
+                    {
+                        // The send fails only if the worker panicked, and the panic is in the log.
+                        let _ = self.place_requests.send(request);
+                    }
+                    (action, true)
+                }
             }
-            CGEventType::KeyUp => replacement(event, self.remapper.key_up(keycode(event))?, false),
+            CGEventType::KeyUp => (self.remapper.key_up(keycode(event)), false),
             CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
                 if let Some(port) = &self.port {
                     CGEvent::tap_enable(port, true);
                 }
-                None
+                return Outcome::Pass;
             }
-            _ => None,
+            _ => return Outcome::Pass,
+        };
+        match action {
+            None => Outcome::Pass,
+            Some(Action::Send(combo)) => {
+                replacement(event, combo, key_down).map_or(Outcome::Pass, Outcome::Replace)
+            }
+            Some(Action::Place(_)) => Outcome::Drop,
         }
     }
 
@@ -189,6 +223,171 @@ fn frontmost_bundle_id() -> Option<String> {
     })
 }
 
+// NSScreen needs the main thread, where the tap calls back. The AX calls that
+// follow can block on a hung app, so they run on the worker in `place_windows`.
+fn place_request(place: Place) -> Option<PlaceRequest> {
+    let mtm = MainThreadMarker::new()?;
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let screens = NSScreen::screens(mtm)
+            .to_vec()
+            .iter()
+            .map(|screen| Screen {
+                frame: rect(screen.frame()),
+                visible_frame: rect(screen.visibleFrame()),
+            })
+            .collect();
+        Some(PlaceRequest {
+            pid: app.processIdentifier(),
+            screens,
+            place,
+        })
+    })
+}
+
+fn rect(cg: CGRect) -> Rect {
+    Rect {
+        x: cg.origin.x,
+        y: cg.origin.y,
+        width: cg.size.width,
+        height: cg.size.height,
+    }
+}
+
+type AxFailure = (&'static str, AXError);
+
+fn place_windows(requests: Receiver<PlaceRequest>) {
+    // SAFETY: AXUIElementCreateSystemWide has no preconditions.
+    let system_wide = unsafe { AXUIElement::new_system_wide() };
+    // A hung app blocks each AX call until this timeout, 6 s by default. Set on
+    // the system-wide element, it applies to every element of this process.
+    // SAFETY: the element is valid, and the timeout is positive.
+    let code = unsafe { system_wide.set_messaging_timeout(1.0) };
+    if code != AXError::Success {
+        eprintln!(
+            "key-remap: cannot set the Accessibility timeout: AX error {}",
+            code.0
+        );
+    }
+    for request in requests {
+        if let Err((attribute, code)) = place_window(&request) {
+            eprintln!(
+                "key-remap: cannot place the window: {attribute}: AX error {}",
+                code.0
+            );
+        }
+    }
+}
+
+fn place_window(request: &PlaceRequest) -> Result<(), AxFailure> {
+    // SAFETY: AXUIElementCreateApplication accepts any pid.
+    let app = unsafe { AXUIElement::new_application(request.pid) };
+    let window = copy_attribute(&app, "AXFocusedWindow")?
+        .downcast::<AXUIElement>()
+        .map_err(|_| ("AXFocusedWindow", AXError::Failure))?;
+    let position: CGPoint = read_attribute(&window, "AXPosition")?;
+    let size: CGSize = read_attribute(&window, "AXSize")?;
+    let window_rect = Rect {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    };
+    let Some(target) = place::target(request.place, window_rect, &request.screens) else {
+        return Ok(());
+    };
+    let size = CGSize {
+        width: target.width,
+        height: target.height,
+    };
+    write_attribute(&window, "AXSize", size)?;
+    write_attribute(
+        &window,
+        "AXPosition",
+        CGPoint {
+            x: target.x,
+            y: target.y,
+        },
+    )?;
+    // A window can shrink a new size to fit the screen around its old position,
+    // so the size goes again after the move.
+    write_attribute(&window, "AXSize", size)
+}
+
+fn ax_result(attribute: &'static str, code: AXError) -> Result<(), AxFailure> {
+    if code == AXError::Success {
+        Ok(())
+    } else {
+        Err((attribute, code))
+    }
+}
+
+fn copy_attribute(
+    element: &AXUIElement,
+    attribute: &'static str,
+) -> Result<CFRetained<CFType>, AxFailure> {
+    let mut value: *const CFType = ptr::null();
+    // SAFETY: `value` is a valid place for the call to store the copied value.
+    let code = unsafe {
+        element.copy_attribute_value(
+            &CFString::from_static_str(attribute),
+            NonNull::from(&mut value),
+        )
+    };
+    ax_result(attribute, code)?;
+    let value = NonNull::new(value.cast_mut()).ok_or((attribute, AXError::NoValue))?;
+    // SAFETY: a successful copy hands the caller one reference to the value.
+    Ok(unsafe { CFRetained::from_raw(value) })
+}
+
+/// # Safety
+///
+/// `KIND` must name the structure that `Self` is.
+unsafe trait AxStruct: Default {
+    const KIND: AXValueType;
+}
+
+// SAFETY: an AXValue of type CGPoint wraps a CGPoint.
+unsafe impl AxStruct for CGPoint {
+    const KIND: AXValueType = AXValueType::CGPoint;
+}
+
+// SAFETY: an AXValue of type CGSize wraps a CGSize.
+unsafe impl AxStruct for CGSize {
+    const KIND: AXValueType = AXValueType::CGSize;
+}
+
+fn read_attribute<T: AxStruct>(
+    element: &AXUIElement,
+    attribute: &'static str,
+) -> Result<T, AxFailure> {
+    let value = copy_attribute(element, attribute)?
+        .downcast::<AXValue>()
+        .map_err(|_| (attribute, AXError::Failure))?;
+    let mut out = T::default();
+    // SAFETY: `out` is the structure that `T::KIND` names.
+    let read = unsafe { value.value(T::KIND, NonNull::from(&mut out).cast()) };
+    if read {
+        Ok(out)
+    } else {
+        Err((attribute, AXError::Failure))
+    }
+}
+
+fn write_attribute<T: AxStruct>(
+    element: &AXUIElement,
+    attribute: &'static str,
+    value: T,
+) -> Result<(), AxFailure> {
+    // SAFETY: `value` is the structure that `T::KIND` names.
+    let value = unsafe { AXValue::new(T::KIND, NonNull::from(&value).cast()) }
+        .ok_or((attribute, AXError::Failure))?;
+    // SAFETY: the element and the value are valid CF objects.
+    let code =
+        unsafe { element.set_attribute_value(&CFString::from_static_str(attribute), &value) };
+    ax_result(attribute, code)
+}
+
 unsafe extern "C-unwind" fn on_event(
     _proxy: CGEventTapProxy,
     event_type: CGEventType,
@@ -204,8 +403,9 @@ unsafe extern "C-unwind" fn on_event(
     match catch_unwind(AssertUnwindSafe(|| tap.handle(event_type, event_ref))) {
         // The system releases a returned new event along with the original,
         // so ownership of the replacement passes to the system.
-        Ok(Some(sent)) => CFRetained::into_raw(sent).as_ptr(),
-        Ok(None) | Err(_) => event.as_ptr(),
+        Ok(Outcome::Replace(sent)) => CFRetained::into_raw(sent).as_ptr(),
+        Ok(Outcome::Drop) => ptr::null_mut(),
+        Ok(Outcome::Pass) | Err(_) => event.as_ptr(),
     }
 }
 
@@ -226,11 +426,14 @@ pub fn run(
         eprintln!("{PERMISSION_HELP}");
         return ExitCode::FAILURE;
     }
+    let (place_requests, requests) = mpsc::channel();
+    thread::spawn(move || place_windows(requests));
     let tap = Box::into_raw(Box::new(Tap {
         remapper: Remapper::new(rules),
         config_path,
         config_modified,
         port: None,
+        place_requests,
     }));
     let mask = (1 << CGEventType::KeyDown.0) | (1 << CGEventType::KeyUp.0);
     // SAFETY: `on_event` matches the callback signature, and `tap` is never freed.
@@ -437,6 +640,15 @@ mod tests {
             config_path,
             config_modified: None,
             port: None,
+            place_requests: mpsc::channel().0,
+        }
+    }
+
+    fn replaced(outcome: Outcome) -> CFRetained<CGEvent> {
+        match outcome {
+            Outcome::Replace(sent) => sent,
+            Outcome::Pass => panic!("the event passed through"),
+            Outcome::Drop => panic!("the event was dropped"),
         }
     }
 
@@ -446,9 +658,12 @@ mod tests {
 
     fn press(tap: &mut Tap, key: &str) -> KeyCode {
         let down = key_event(key, true, NON_COALESCED);
-        let sent = tap.handle(CGEventType::KeyDown, &down);
+        let outcome = tap.handle(CGEventType::KeyDown, &down);
         tap.handle(CGEventType::KeyUp, &key_event(key, false, NON_COALESCED));
-        keycode(sent.as_deref().unwrap_or(&down))
+        match outcome {
+            Outcome::Replace(sent) => keycode(&sent),
+            Outcome::Pass | Outcome::Drop => keycode(&down),
+        }
     }
 
     #[test]
@@ -458,41 +673,42 @@ mod tests {
         let shift_up = SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED;
 
         let down = key_event("h", true, CTRL | LCTL | SHIFT | RSHIFT | NON_COALESCED);
-        let sent = tap.handle(CGEventType::KeyDown, &down).unwrap();
+        let sent = replaced(tap.handle(CGEventType::KeyDown, &down));
         assert_eq!(read(&sent), (CGEventType::KeyDown, up, shift_up));
         assert_eq!(copied_fields(&sent), (0, JIS, USER_DATA, TIMESTAMP));
 
         let repeat = repeat_event("h", SHIFT | RSHIFT | NON_COALESCED);
-        let sent = tap.handle(CGEventType::KeyDown, &repeat).unwrap();
+        let sent = replaced(tap.handle(CGEventType::KeyDown, &repeat));
         assert_eq!(read(&sent), (CGEventType::KeyDown, up, shift_up));
         assert_eq!(copied_fields(&sent), (1, JIS, USER_DATA, TIMESTAMP));
 
         let release = key_event("h", false, NON_COALESCED);
-        let sent = tap.handle(CGEventType::KeyUp, &release).unwrap();
+        let sent = replaced(tap.handle(CGEventType::KeyUp, &release));
         assert_eq!(read(&sent), (CGEventType::KeyUp, up, shift_up));
         assert_eq!(copied_fields(&sent), (0, JIS, USER_DATA, TIMESTAMP));
 
         let other = key_event("g", true, CTRL | LCTL);
-        assert!(tap.handle(CGEventType::KeyDown, &other).is_none());
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &other),
+            Outcome::Pass
+        ));
     }
 
     #[test]
     fn a_remapped_key_types_the_target_keys_character() {
         let mut tap = tap("[[rules]]\nfrom = \"escape\"\nto = \"tab\"\n", no_config());
         let escape = key_event("escape", true, CMD | LCMD | NON_COALESCED);
-        let sent = tap.handle(CGEventType::KeyDown, &escape).unwrap();
+        let sent = replaced(tap.handle(CGEventType::KeyDown, &escape));
         assert_eq!(typed(&sent), "\t");
     }
 
     #[test]
     fn a_remapped_key_is_translated_for_the_original_keyboard_type() {
         let mut tap = tap("[[rules]]\nfrom = \"escape\"\nto = \"yen\"\n", no_config());
-        let sent = tap
-            .handle(
-                CGEventType::KeyDown,
-                &key_event("escape", true, NON_COALESCED),
-            )
-            .unwrap();
+        let sent = replaced(tap.handle(
+            CGEventType::KeyDown,
+            &key_event("escape", true, NON_COALESCED),
+        ));
         assert_ne!(typed(&sent), "", "the JIS-only yen key typed nothing");
     }
 
@@ -502,13 +718,47 @@ mod tests {
         let mut tap = tap(rules, no_config());
 
         let down = key_event("h", true, NON_COALESCED);
-        assert!(tap.handle(CGEventType::KeyDown, &down).is_none());
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &down),
+            Outcome::Pass
+        ));
 
         let repeat = repeat_event("h", CTRL | LCTL | NON_COALESCED);
-        assert!(tap.handle(CGEventType::KeyDown, &repeat).is_none());
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &repeat),
+            Outcome::Pass
+        ));
 
         let up = key_event("h", false, CTRL | LCTL | NON_COALESCED);
-        assert!(tap.handle(CGEventType::KeyUp, &up).is_none());
+        assert!(matches!(tap.handle(CGEventType::KeyUp, &up), Outcome::Pass));
+    }
+
+    #[test]
+    fn handle_drops_every_event_of_a_key_that_places_a_window() {
+        let mut tap = tap(
+            "[[rules]]\nfrom = \"opt+left\"\nplace = \"left\"\n",
+            no_config(),
+        );
+        let opt = ALT | LALT | FN | NUMPAD | NON_COALESCED;
+
+        let down = key_event("left", true, opt);
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &down),
+            Outcome::Drop
+        ));
+        let repeat = repeat_event("left", NON_COALESCED);
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &repeat),
+            Outcome::Drop
+        ));
+        let up = key_event("left", false, NON_COALESCED);
+        assert!(matches!(tap.handle(CGEventType::KeyUp, &up), Outcome::Drop));
+
+        let word = key_event("left", true, opt | SHIFT | LSHIFT);
+        assert!(matches!(
+            tap.handle(CGEventType::KeyDown, &word),
+            Outcome::Pass
+        ));
     }
 
     #[test]

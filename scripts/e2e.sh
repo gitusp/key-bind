@@ -82,8 +82,76 @@ DispatchQueue.main.asyncAfter(deadline: .now() + (expected == 0 ? 0 : 3)) {
 CFRunLoopRun()
 EOF
 
-echo "e2e: compiling the key observer"
+cat >"$work/place.swift" <<'EOF'
+import AppKit
+
+let tag: Int64 = 0x6b72_6532
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let previous = NSWorkspace.shared.frontmostApplication
+let visible = NSScreen.screens[0].visibleFrame
+let window = NSWindow(
+    contentRect: NSRect(x: visible.midX - 200, y: visible.midY - 150, width: 400, height: 300),
+    styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+let leftHalf = NSRect(
+    x: visible.minX, y: visible.minY,
+    width: (visible.minX + visible.width / 2).rounded(.down) - visible.minX, height: visible.height)
+let checks: [(String, CGKeyCode, NSRect)] = [
+    ("opt+left places the window on the left half", 123, leftHalf),
+    ("opt+enter fills the screen", 36, visible),
+]
+
+func finish(_ status: Int32, _ message: String? = nil) -> Never {
+    if let message { print(message) }
+    fflush(stdout)
+    previous?.activate()
+    exit(status)
+}
+
+func near(_ a: NSRect, _ b: NSRect) -> Bool {
+    [a.minX - b.minX, a.minY - b.minY, a.width - b.width, a.height - b.height].allSatisfy { abs($0) <= 1 }
+}
+
+func post(_ key: CGKeyCode) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)!
+        event.flags = .maskAlternate
+        event.setIntegerValueField(.eventSourceUserData, value: tag)
+        event.post(tap: .cghidEventTap)
+    }
+}
+
+func wait(until done: () -> Bool) async -> Bool {
+    for _ in 0..<100 where !done() {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return done()
+}
+
+Task { @MainActor in
+    window.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    let pid = ProcessInfo.processInfo.processIdentifier
+    guard await wait(until: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid })
+    else { finish(1, "the window app did not become frontmost") }
+    // key-remap learns the frontmost app from its own NSWorkspace, which can
+    // lag this one. A key that arrives first would place the previous app's window.
+    try? await Task.sleep(for: .milliseconds(100))
+    for (description, key, expected) in checks {
+        post(key)
+        guard await wait(until: { near(window.frame, expected) })
+        else { finish(1, "\(description): expected \(expected), got \(window.frame)") }
+        print("ok: \(description)")
+    }
+    finish(0)
+}
+app.run()
+EOF
+
+echo "e2e: compiling the key observer and the window app"
 /usr/bin/swiftc -O -o "$work/observe" "$work/observe.swift"
+/usr/bin/swiftc -O -o "$work/place" "$work/place.swift"
 "$work/observe" >/dev/null ||
 	fail "grant Accessibility to this terminal app in System Settings > Privacy & Security > Accessibility, then run the script again"
 
@@ -120,6 +188,14 @@ only = ["$frontmost"]
 from = "a"
 to = "b"
 except = ["$frontmost"]
+
+[[rules]]
+from = "opt+left"
+place = "left"
+
+[[rules]]
+from = "opt+enter"
+place = "fill"
 EOF
 
 echo "e2e: building key-remap"
@@ -127,10 +203,10 @@ cargo build --quiet --manifest-path "$repo/Cargo.toml"
 XDG_CONFIG_HOME="$work/config" "$repo/target/debug/key-remap" 2>"$work/key-remap.log" &
 remap_pid=$!
 for _ in {1..50}; do
-	grep -q '^loaded 5 rules' "$work/key-remap.log" && break
+	grep -q '^loaded 7 rules' "$work/key-remap.log" && break
 	sleep 0.1
 done
-grep -q '^loaded 5 rules' "$work/key-remap.log" || fail "key-remap did not load the config: $(cat "$work/key-remap.log")"
+grep -q '^loaded 7 rules' "$work/key-remap.log" || fail "key-remap did not load the config: $(cat "$work/key-remap.log")"
 sleep 0.5
 
 expect "ctrl+h becomes delete" ctrl+h "down delete up delete"
@@ -140,6 +216,9 @@ expect "held shift passes through" shift+escape "down tab+shift up tab+shift"
 expect "an only rule for the frontmost app fires" q "down w up w"
 expect "an except rule for the frontmost app does not fire" a "down a up a"
 expect "an unmatched key passes through" x "down x up x"
+
+window_checks=$("$work/place") || fail "${window_checks##*$'\n'}"
+sed 's/^/e2e: /' <<<"$window_checks"
 
 kill -0 "$remap_pid" 2>/dev/null || fail "key-remap exited: $(cat "$work/key-remap.log")"
 echo "e2e: all checks passed"

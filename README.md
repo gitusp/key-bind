@@ -1,0 +1,194 @@
+# key-remap
+
+key-remap changes what a key press sends on macOS. You write rules in a TOML file, such as "ctrl+h sends backspace" or "escape and tab trade places". A rule can apply only in some apps, or in every app except some. There is no settings window.
+
+## Install
+
+You need macOS and a Rust toolchain.
+
+```sh
+cargo install --git https://github.com/gitusp/key-remap
+```
+
+The binary goes to `~/.cargo/bin/key-remap`.
+
+## Grant Accessibility permission
+
+key-remap reads and rewrites key events, so it needs Accessibility permission. If the permission is missing, key-remap asks macOS to show a prompt, prints where to grant it, and exits with status 1.
+
+Open **System Settings > Privacy & Security > Accessibility** and turn on the app that starts key-remap:
+
+- When you start key-remap from a terminal, turn on the terminal app.
+- When launchd starts key-remap at login, turn on the `key-remap` binary itself.
+
+A grant on the `key-remap` binary applies only to that exact build. After you rebuild or reinstall key-remap, the old grant no longer applies. Remove the `key-remap` entry from the list, add the new binary, and restart key-remap.
+
+## Write the config file
+
+key-remap reads `$XDG_CONFIG_HOME/key-remap/config.toml`. When `XDG_CONFIG_HOME` is not set, or is not an absolute path, it reads `~/.config/key-remap/config.toml`. Run `key-remap --help` to print the path it uses.
+
+Each rule is a `[[rules]]` table:
+
+```toml
+[[rules]]
+from = "ctrl+h"
+to = "backspace"
+except = ["com.apple.Terminal"]
+
+[[rules]]
+from = "escape"
+to = "tab"
+
+[[rules]]
+from = "tab"
+to = "escape"
+
+[[rules]]
+from = "cmd+shift+j"
+to = "page_down"
+only = ["com.apple.Safari", "org.mozilla.firefox"]
+```
+
+| Field | Required | Value |
+| --- | --- | --- |
+| `from` | yes | The key combination to catch. |
+| `to` | yes | The key combination to send instead. |
+| `only` | no | Bundle ids. The rule applies only when one of these apps is frontmost. |
+| `except` | no | Bundle ids. The rule applies unless one of these apps is frontmost. |
+
+A rule can have `only` or `except`, but not both. Any other field is an error.
+
+A key combination is zero or more modifier names, then one key name, joined by `+`. Names are lowercase. The key name comes last, for example `cmd+shift+k`, `ctrl+h`, or `escape`.
+
+key-remap reloads the file on the first key press after you save it. If key-remap cannot read or parse the new file, it prints the error and keeps the previous rules. At startup, an error in the file stops key-remap with the line and column of the problem.
+
+## Key and modifier names
+
+Key names refer to the physical position of a key on a US ANSI keyboard. On another layout, a name means the key in that position. For example, `a` on a French AZERTY keyboard is the key labeled Q. Where a row lists two names, both mean the same key.
+
+| Key | Names |
+| --- | --- |
+| Letters | `a` to `z` |
+| Digits on the main row | `0` to `9` |
+| Function keys | `f1` to `f20` |
+| Return | `return`, `enter` |
+| Tab | `tab` |
+| Space | `space` |
+| Delete, left of the cursor | `delete`, `backspace` |
+| Delete, right of the cursor | `forward_delete` |
+| Escape | `escape`, `esc` |
+| Arrows | `left`, `right`, `up`, `down` |
+| Home and End | `home`, `end` |
+| Page Up and Page Down | `page_up`, `page_down` |
+| `-` | `minus` |
+| `=` | `equal` |
+| `[` | `left_bracket` |
+| `]` | `right_bracket` |
+| `\` | `backslash` |
+| `;` | `semicolon` |
+| `'` | `quote` |
+| `,` | `comma` |
+| `.` | `period` |
+| `/` | `slash` |
+| `` ` `` | `grave` |
+| JIS 英数 | `eisu` |
+| JIS かな | `kana` |
+| JIS ¥ | `yen` |
+| JIS _ | `underscore` |
+
+`enter` is the main Return key, not the Enter key on a numeric keypad.
+
+| Modifier | Names |
+| --- | --- |
+| Command | `cmd`, `command` |
+| Control | `ctrl`, `control` |
+| Option | `opt`, `option`, `alt` |
+| Shift | `shift` |
+
+Left and right modifier keys are the same modifier.
+
+## How rules match
+
+When a key goes down, key-remap looks for rules whose `from` key is that key and whose `from` modifiers are all held. Other held modifiers do not stop a match. With the rule `ctrl+h` to `backspace`, ctrl+h and option+ctrl+h both match.
+
+The app filter must also pass. `only` passes when the frontmost app's bundle id is in the list. `except` passes when it is not in the list, or when macOS reports no frontmost app. Bundle ids must match exactly, including case.
+
+If several rules match, the rule with the most modifiers in `from` wins. If two rules have the same number, the rule that comes first in the file wins.
+
+Held modifiers that the winning rule does not name pass through to the output. With the rule `escape` to `tab`, shift+escape sends shift+tab. With `ctrl+h` to `backspace`, option+ctrl+h sends option+backspace.
+
+key-remap never matches its own output against the rules. Two rules that swap escape and tab therefore work together, and a key does not pass through two rules.
+
+A remapped key stays remapped until you release it. Autorepeat sends the same combination, and the key release goes out as the same key, even if you release a modifier first.
+
+## Find an app's bundle id
+
+```sh
+osascript -e 'id of app "Safari"'
+```
+
+This prints `com.apple.Safari`.
+
+## Run at login
+
+1. Write this file to `~/Library/LaunchAgents/io.github.gitusp.key-remap.plist`. Replace `/Users/you` with your home directory, because launchd does not expand `~`.
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+       <key>Label</key>
+       <string>io.github.gitusp.key-remap</string>
+       <key>ProgramArguments</key>
+       <array>
+           <string>/Users/you/.cargo/bin/key-remap</string>
+       </array>
+       <key>RunAtLoad</key>
+       <true/>
+       <key>KeepAlive</key>
+       <dict>
+           <key>Crashed</key>
+           <true/>
+       </dict>
+       <key>StandardErrorPath</key>
+       <string>/tmp/key-remap.log</string>
+   </dict>
+   </plist>
+   ```
+
+2. Grant Accessibility permission to `/Users/you/.cargo/bin/key-remap`, as described in [Grant Accessibility permission](#grant-accessibility-permission).
+
+3. Load the agent:
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.gitusp.key-remap.plist
+   ```
+
+With `KeepAlive` set to `Crashed`, launchd restarts key-remap after a crash, but not after it exits with an error such as a missing permission. Check the log file when key-remap does not run.
+
+launchd does not set `XDG_CONFIG_HOME`, so the agent reads `~/.config/key-remap/config.toml`. To use another directory, add an `EnvironmentVariables` dictionary with `XDG_CONFIG_HOME` to the plist.
+
+key-remap writes startup messages, reloads, and errors to the log file. It never logs the keys you type.
+
+After a reinstall, grant the permission again, then restart the agent:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/io.github.gitusp.key-remap
+```
+
+To stop the agent and keep it from starting at login:
+
+```sh
+launchctl bootout gui/$(id -u)/io.github.gitusp.key-remap
+```
+
+## Limitations
+
+- Caps lock, fn, and the modifier keys cannot be a `from` or a `to` key.
+- Keys that are not in the name table, such as numeric keypad keys and media keys, cannot appear in a rule.
+- `only` and `except` check the app that macOS reports as frontmost when the key goes down. A panel that takes keys without making its app frontmost is matched as the frontmost app.
+
+## Test
+
+`cargo test` runs the unit tests. `scripts/e2e.sh` types into a TextEdit document through key-remap and checks the text. It needs Accessibility permission for the terminal, and it takes focus for a few seconds.

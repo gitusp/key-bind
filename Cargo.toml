@@ -1,10 +1,10 @@
 [package]
-name = "key-remap"
+name = "key-bind"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal key remapper for macOS, configured with a TOML file"
+description = "Minimal key bindings for macOS that remap keys and place windows, configured with a TOML file"
 license = "MIT"
-repository = "https://github.com/gitusp/key-remap"
+repository = "https://github.com/gitusp/key-bind"
 
 [dependencies]
 objc2 = "0.6"

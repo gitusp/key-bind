@@ -73,11 +73,11 @@ const DEVICE_MODIFIER_BITS: u64 = NX_DEVICELCTLKEYMASK
     | NX_DEVICERCTLKEYMASK;
 
 const PERMISSION_HELP: &str = "\
-key-remap: this process is not trusted for Accessibility, so it cannot remap keys.
-Open System Settings > Privacy & Security > Accessibility and turn on the app that starts key-remap:
-  - your terminal app, when you start key-remap from a terminal
-  - the key-remap binary itself, when launchd starts it
-Then start key-remap again.";
+key-bind: this process is not trusted for Accessibility, so it cannot remap keys or place windows.
+Open System Settings > Privacy & Security > Accessibility and turn on the app that starts key-bind:
+  - your terminal app, when you start key-bind from a terminal
+  - the key-bind binary itself, when launchd starts it
+Then start key-bind again.";
 
 fn modifiers_from_flags(flags: u64) -> Modifiers {
     MODIFIER_FLAGS
@@ -183,7 +183,7 @@ impl Tap {
                 );
                 self.remapper.set_rules(rules);
             }
-            Err(err) => eprintln!("key-remap: kept the previous rules. {path}: {err}"),
+            Err(err) => eprintln!("key-bind: kept the previous rules. {path}: {err}"),
         }
     }
 }
@@ -265,14 +265,14 @@ fn place_windows(requests: Receiver<PlaceRequest>) {
     let code = unsafe { system_wide.set_messaging_timeout(1.0) };
     if code != AXError::Success {
         eprintln!(
-            "key-remap: cannot set the Accessibility timeout: AX error {}",
+            "key-bind: cannot set the Accessibility timeout: AX error {}",
             code.0
         );
     }
     for request in requests {
         if let Err((attribute, code)) = place_window(&request) {
             eprintln!(
-                "key-remap: cannot place the window: {attribute}: AX error {}",
+                "key-bind: cannot place the window: {attribute}: AX error {}",
                 code.0
             );
         }
@@ -455,7 +455,7 @@ pub fn run(
         CFMachPort::new_run_loop_source(None, Some(&port), 0),
         CFRunLoop::main(),
     ) else {
-        eprintln!("key-remap: cannot add the event tap to the main run loop");
+        eprintln!("key-bind: cannot add the event tap to the main run loop");
         return ExitCode::FAILURE;
     };
     // SAFETY: the static is a valid run loop mode provided by the framework.
@@ -465,7 +465,7 @@ pub fn run(
     // cannot overlap a borrow from the callback.
     unsafe { (*tap).port = Some(port) };
     CFRunLoop::run();
-    eprintln!("key-remap: the run loop stopped");
+    eprintln!("key-bind: the run loop stopped");
     ExitCode::FAILURE
 }
 
@@ -653,7 +653,7 @@ mod tests {
     }
 
     fn no_config() -> PathBuf {
-        PathBuf::from("/nonexistent/key-remap/config.toml")
+        PathBuf::from("/nonexistent/key-bind/config.toml")
     }
 
     fn press(tap: &mut Tap, key: &str) -> KeyCode {
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn handle_reloads_a_changed_config_and_keeps_rules_on_error() {
-        let dir = std::env::temp_dir().join(format!("key-remap-reload-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("key-bind-reload-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let write = |text: &str, secs: u64| {

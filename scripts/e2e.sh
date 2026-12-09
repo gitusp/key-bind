@@ -2,12 +2,12 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/key-remap-e2e.XXXXXX")
-remap_pid=""
+work=$(mktemp -d "${TMPDIR:-/tmp}/key-bind-e2e.XXXXXX")
+bind_pid=""
 
 cleanup() {
-	if [[ -n $remap_pid ]]; then
-		kill "$remap_pid" 2>/dev/null || true
+	if [[ -n $bind_pid ]]; then
+		kill "$bind_pid" 2>/dev/null || true
 	fi
 	rm -rf "$work"
 }
@@ -135,7 +135,7 @@ Task { @MainActor in
     let pid = ProcessInfo.processInfo.processIdentifier
     guard await wait(until: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid })
     else { finish(1, "the window app did not become frontmost") }
-    // key-remap learns the frontmost app from its own NSWorkspace, which can
+    // key-bind learns the frontmost app from its own NSWorkspace, which can
     // lag this one. A key that arrives first would place the previous app's window.
     try? await Task.sleep(for: .milliseconds(100))
     for (description, key, expected) in checks {
@@ -162,11 +162,11 @@ expect() {
 	echo "e2e: ok: $description"
 }
 
-expect "without key-remap, ctrl+h arrives unchanged" ctrl+h "down h+ctrl up h+ctrl"
+expect "without key-bind, ctrl+h arrives unchanged" ctrl+h "down h+ctrl up h+ctrl"
 
 frontmost=$(osascript -e 'id of application (path to frontmost application as text)')
-mkdir -p "$work/config/key-remap"
-cat >"$work/config/key-remap/config.toml" <<EOF
+mkdir -p "$work/config/key-bind"
+cat >"$work/config/key-bind/config.toml" <<EOF
 [[rules]]
 from = "ctrl+h"
 to = "delete"
@@ -198,15 +198,15 @@ from = "opt+enter"
 place = "fill"
 EOF
 
-echo "e2e: building key-remap"
+echo "e2e: building key-bind"
 cargo build --quiet --manifest-path "$repo/Cargo.toml"
-XDG_CONFIG_HOME="$work/config" "$repo/target/debug/key-remap" 2>"$work/key-remap.log" &
-remap_pid=$!
+XDG_CONFIG_HOME="$work/config" "$repo/target/debug/key-bind" 2>"$work/key-bind.log" &
+bind_pid=$!
 for _ in {1..50}; do
-	grep -q '^loaded 7 rules' "$work/key-remap.log" && break
+	grep -q '^loaded 7 rules' "$work/key-bind.log" && break
 	sleep 0.1
 done
-grep -q '^loaded 7 rules' "$work/key-remap.log" || fail "key-remap did not load the config: $(cat "$work/key-remap.log")"
+grep -q '^loaded 7 rules' "$work/key-bind.log" || fail "key-bind did not load the config: $(cat "$work/key-bind.log")"
 sleep 0.5
 
 expect "ctrl+h becomes delete" ctrl+h "down delete up delete"
@@ -220,5 +220,5 @@ expect "an unmatched key passes through" x "down x up x"
 window_checks=$("$work/place") || fail "${window_checks##*$'\n'}"
 sed 's/^/e2e: /' <<<"$window_checks"
 
-kill -0 "$remap_pid" 2>/dev/null || fail "key-remap exited: $(cat "$work/key-remap.log")"
+kill -0 "$bind_pid" 2>/dev/null || fail "key-bind exited: $(cat "$work/key-bind.log")"
 echo "e2e: all checks passed"

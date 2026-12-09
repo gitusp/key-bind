@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{fmt, fs, io};
 
 use serde::{Deserialize, Deserializer};
@@ -77,9 +78,13 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(err) => write!(f, "{err}"),
-            Self::Parse(err) => write!(f, "{err}"),
+            Self::Parse(err) => write!(f, "{}", err.to_string().trim_end()),
         }
     }
+}
+
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 pub fn load(path: &Path) -> Result<Vec<Rule>, LoadError> {

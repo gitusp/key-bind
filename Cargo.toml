@@ -1,0 +1,9 @@
+[package]
+name = "key-remap"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal key remapper for macOS, configured with a TOML file"
+license = "MIT"
+repository = "https://github.com/gitusp/key-remap"
+
+[dependencies]

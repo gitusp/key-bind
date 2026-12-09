@@ -182,7 +182,7 @@ This prints `com.apple.Safari`.
            <true/>
        </dict>
        <key>StandardErrorPath</key>
-       <string>/tmp/key-bind.log</string>
+       <string>/Users/you/Library/Logs/key-bind.log</string>
    </dict>
    </plist>
    ```

@@ -418,6 +418,7 @@ fn is_trusted_with_prompt() -> bool {
 }
 
 pub fn run(
+    _mtm: MainThreadMarker,
     config_path: PathBuf,
     config_modified: Option<SystemTime>,
     rules: Vec<Rule>,
@@ -461,8 +462,9 @@ pub fn run(
     // SAFETY: the static is a valid run loop mode provided by the framework.
     main_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
     CGEvent::tap_enable(&port, true);
-    // SAFETY: the callback runs only inside `CFRunLoop::run` below, so this write
-    // cannot overlap a borrow from the callback.
+    // SAFETY: `_mtm` proves this is the main thread, and the callback runs on the
+    // main run loop only inside `CFRunLoop::run` below, so this write cannot
+    // overlap a borrow from the callback.
     unsafe { (*tap).port = Some(port) };
     CFRunLoop::run();
     eprintln!("key-bind: the run loop stopped");

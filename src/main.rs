@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use key_bind::config::{self, LoadError};
 use key_bind::macos;
+use objc2::MainThreadMarker;
 
 const USAGE: &str = "usage: key-bind [--help | --version]";
 
@@ -97,5 +98,6 @@ fn run() -> ExitCode {
         if rules.len() == 1 { "" } else { "s" },
         path.display()
     );
-    macos::run(path, modified, rules)
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
+    macos::run(mtm, path, modified, rules)
 }

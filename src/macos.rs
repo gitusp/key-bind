@@ -1,0 +1,451 @@
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::ptr::NonNull;
+use std::time::SystemTime;
+
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSWorkspace;
+use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+};
+
+use crate::config::{self, Rule};
+use crate::keys::{Combo, KeyCode, KeyKind, Modifiers};
+use crate::remap::Remapper;
+
+const SECONDARY_FN: u64 = CGEventFlags::MaskSecondaryFn.0;
+const NUMERIC_PAD: u64 = CGEventFlags::MaskNumericPad.0;
+
+const NX_DEVICELCTLKEYMASK: u64 = 0x1;
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x2;
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x4;
+const NX_DEVICELCMDKEYMASK: u64 = 0x8;
+const NX_DEVICERCMDKEYMASK: u64 = 0x10;
+const NX_DEVICELALTKEYMASK: u64 = 0x20;
+const NX_DEVICERALTKEYMASK: u64 = 0x40;
+const NX_DEVICERCTLKEYMASK: u64 = 0x2000;
+
+const MODIFIER_FLAGS: [(Modifiers, u64, u64); 4] = [
+    (
+        Modifiers::SHIFT,
+        CGEventFlags::MaskShift.0,
+        NX_DEVICELSHIFTKEYMASK,
+    ),
+    (
+        Modifiers::CTRL,
+        CGEventFlags::MaskControl.0,
+        NX_DEVICELCTLKEYMASK,
+    ),
+    (
+        Modifiers::OPT,
+        CGEventFlags::MaskAlternate.0,
+        NX_DEVICELALTKEYMASK,
+    ),
+    (
+        Modifiers::CMD,
+        CGEventFlags::MaskCommand.0,
+        NX_DEVICELCMDKEYMASK,
+    ),
+];
+
+const DEVICE_MODIFIER_BITS: u64 = NX_DEVICELCTLKEYMASK
+    | NX_DEVICELSHIFTKEYMASK
+    | NX_DEVICERSHIFTKEYMASK
+    | NX_DEVICELCMDKEYMASK
+    | NX_DEVICERCMDKEYMASK
+    | NX_DEVICELALTKEYMASK
+    | NX_DEVICERALTKEYMASK
+    | NX_DEVICERCTLKEYMASK;
+
+const PERMISSION_HELP: &str = "\
+key-remap: this process is not trusted for Accessibility, so it cannot remap keys.
+Open System Settings > Privacy & Security > Accessibility and turn on the app that starts key-remap:
+  - your terminal app, when you start key-remap from a terminal
+  - the key-remap binary itself, when launchd starts it
+Then start key-remap again.";
+
+fn modifiers_from_flags(flags: u64) -> Modifiers {
+    MODIFIER_FLAGS
+        .iter()
+        .filter(|&&(_, generic, _)| flags & generic != 0)
+        .fold(Modifiers::NONE, |mods, &(modifier, ..)| {
+            mods.union(modifier)
+        })
+}
+
+fn output_flags(original: u64, combo: Combo) -> u64 {
+    let replaced = MODIFIER_FLAGS.iter().fold(
+        DEVICE_MODIFIER_BITS | SECONDARY_FN | NUMERIC_PAD,
+        |bits, &(_, generic, _)| bits | generic,
+    );
+    let modifiers = MODIFIER_FLAGS
+        .iter()
+        .filter(|&&(modifier, ..)| combo.mods.contains(modifier))
+        .fold(0, |bits, &(_, generic, device)| bits | generic | device);
+    let key = match combo.key.kind() {
+        KeyKind::Plain => 0,
+        KeyKind::Function => SECONDARY_FN,
+        KeyKind::Arrow => SECONDARY_FN | NUMERIC_PAD,
+    };
+    original & !replaced | modifiers | key
+}
+
+struct Tap {
+    remapper: Remapper,
+    config_path: PathBuf,
+    config_modified: Option<SystemTime>,
+    port: Option<CFRetained<CFMachPort>>,
+}
+
+impl Tap {
+    fn handle(&mut self, event_type: CGEventType, event: &CGEvent) {
+        match event_type {
+            CGEventType::KeyDown => {
+                let key = keycode(event);
+                let autorepeat = CGEvent::integer_value_field(
+                    Some(event),
+                    CGEventField::KeyboardEventAutorepeat,
+                );
+                let combo = if autorepeat != 0 {
+                    self.remapper.key_repeat(key)
+                } else {
+                    self.reload_if_changed();
+                    let pressed = modifiers_from_flags(CGEvent::flags(Some(event)).0);
+                    self.remapper.key_down(key, pressed, frontmost_bundle_id)
+                };
+                if let Some(combo) = combo {
+                    rewrite(event, combo);
+                }
+            }
+            CGEventType::KeyUp => {
+                if let Some(combo) = self.remapper.key_up(keycode(event)) {
+                    rewrite(event, combo);
+                }
+            }
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+                if let Some(port) = &self.port {
+                    CGEvent::tap_enable(port, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reload_if_changed(&mut self) {
+        let modified = config::modified(&self.config_path);
+        if modified == self.config_modified {
+            return;
+        }
+        self.config_modified = modified;
+        let path = self.config_path.display();
+        match config::load(&self.config_path) {
+            Ok(rules) => {
+                eprintln!(
+                    "reloaded {} rule{} from {path}",
+                    rules.len(),
+                    if rules.len() == 1 { "" } else { "s" }
+                );
+                self.remapper.set_rules(rules);
+            }
+            Err(err) => eprintln!("key-remap: kept the previous rules. {path}: {err}"),
+        }
+    }
+}
+
+fn keycode(event: &CGEvent) -> KeyCode {
+    let raw = CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode);
+    KeyCode::from_raw(raw as u16)
+}
+
+fn rewrite(event: &CGEvent, combo: Combo) {
+    let flags = output_flags(CGEvent::flags(Some(event)).0, combo);
+    CGEvent::set_integer_value_field(
+        Some(event),
+        CGEventField::KeyboardEventKeycode,
+        combo.key.raw().into(),
+    );
+    CGEvent::set_flags(Some(event), CGEventFlags(flags));
+}
+
+fn frontmost_bundle_id() -> Option<String> {
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        Some(app.bundleIdentifier()?.to_string())
+    })
+}
+
+unsafe extern "C-unwind" fn on_event(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    tap: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `tap` is the leaked `Tap` that `run` registered, and the tap
+    // calls back only on the main run loop, so nothing else borrows it.
+    let tap = unsafe { &mut *tap.cast::<Tap>() };
+    // SAFETY: the event stays valid for the duration of the callback.
+    let event_ref = unsafe { event.as_ref() };
+    // A panic must not unwind into CoreGraphics. The event passes through unchanged.
+    let _ = catch_unwind(AssertUnwindSafe(|| tap.handle(event_type, event_ref)));
+    event.as_ptr()
+}
+
+fn is_trusted_with_prompt() -> bool {
+    // SAFETY: the static is a valid CFString provided by the framework.
+    let prompt = unsafe { kAXTrustedCheckOptionPrompt };
+    let options = CFDictionary::from_slices(&[prompt], &[CFBoolean::new(true)]);
+    // SAFETY: the options dictionary maps a CFString key to a CFBoolean, as documented.
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
+}
+
+pub fn run(
+    config_path: PathBuf,
+    config_modified: Option<SystemTime>,
+    rules: Vec<Rule>,
+) -> ExitCode {
+    if !is_trusted_with_prompt() {
+        eprintln!("{PERMISSION_HELP}");
+        return ExitCode::FAILURE;
+    }
+    let tap = Box::into_raw(Box::new(Tap {
+        remapper: Remapper::new(rules),
+        config_path,
+        config_modified,
+        port: None,
+    }));
+    let mask = (1 << CGEventType::KeyDown.0) | (1 << CGEventType::KeyUp.0);
+    // SAFETY: `on_event` matches the callback signature, and `tap` is never freed.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::HIDEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(on_event),
+            tap.cast(),
+        )
+    };
+    let Some(port) = port else {
+        eprintln!("{PERMISSION_HELP}");
+        return ExitCode::FAILURE;
+    };
+    let (Some(source), Some(main_loop)) = (
+        CFMachPort::new_run_loop_source(None, Some(&port), 0),
+        CFRunLoop::main(),
+    ) else {
+        eprintln!("key-remap: cannot add the event tap to the main run loop");
+        return ExitCode::FAILURE;
+    };
+    // SAFETY: the static is a valid run loop mode provided by the framework.
+    main_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+    CGEvent::tap_enable(&port, true);
+    // SAFETY: the callback runs only inside `CFRunLoop::run` below, so this write
+    // cannot overlap a borrow from the callback.
+    unsafe { (*tap).port = Some(port) };
+    CFRunLoop::run();
+    eprintln!("key-remap: the run loop stopped");
+    ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const SHIFT: u64 = 0x2_0000;
+    const CTRL: u64 = 0x4_0000;
+    const ALT: u64 = 0x8_0000;
+    const CMD: u64 = 0x10_0000;
+    const LCTL: u64 = 0x1;
+    const LSHIFT: u64 = 0x2;
+    const RSHIFT: u64 = 0x4;
+    const LCMD: u64 = 0x8;
+    const LALT: u64 = 0x20;
+    const RCTL: u64 = 0x2000;
+    const FN: u64 = 0x80_0000;
+    const NUMPAD: u64 = 0x20_0000;
+    const CAPS_LOCK: u64 = 0x1_0000;
+    const NON_COALESCED: u64 = 0x100;
+
+    fn combo(s: &str) -> Combo {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn reads_generic_modifier_masks() {
+        assert_eq!(modifiers_from_flags(NON_COALESCED), Modifiers::NONE);
+        assert_eq!(
+            modifiers_from_flags(CTRL | RCTL | SHIFT | LSHIFT | NON_COALESCED),
+            combo("ctrl+shift+a").mods
+        );
+        assert_eq!(
+            modifiers_from_flags(CMD | ALT | CAPS_LOCK),
+            combo("cmd+opt+a").mods
+        );
+    }
+
+    #[test]
+    fn ignores_fn_and_numeric_pad_bits() {
+        assert_eq!(modifiers_from_flags(FN | NUMPAD | CTRL), Modifiers::CTRL);
+    }
+
+    #[test]
+    fn output_replaces_modifiers_and_keeps_other_bits() {
+        let original = CTRL | RCTL | CAPS_LOCK | NON_COALESCED;
+        assert_eq!(
+            output_flags(original, combo("backspace")),
+            CAPS_LOCK | NON_COALESCED
+        );
+        assert_eq!(
+            output_flags(SHIFT | RSHIFT | NON_COALESCED, combo("cmd+shift+tab")),
+            CMD | LCMD | SHIFT | LSHIFT | NON_COALESCED
+        );
+        assert_eq!(
+            output_flags(NON_COALESCED, combo("ctrl+opt+k")),
+            CTRL | LCTL | ALT | LALT | NON_COALESCED
+        );
+    }
+
+    #[test]
+    fn arrow_target_gets_fn_and_numeric_pad() {
+        assert_eq!(
+            output_flags(CTRL | LCTL | NON_COALESCED, combo("shift+left")),
+            SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED
+        );
+    }
+
+    #[test]
+    fn function_and_navigation_targets_get_fn_only() {
+        for target in [
+            "f5",
+            "home",
+            "end",
+            "page_up",
+            "page_down",
+            "forward_delete",
+        ] {
+            assert_eq!(
+                output_flags(NON_COALESCED, combo(target)),
+                FN | NON_COALESCED,
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_target_drops_the_source_keys_fn_bits() {
+        assert_eq!(
+            output_flags(FN | NUMPAD | NON_COALESCED, combo("escape")),
+            NON_COALESCED
+        );
+    }
+
+    fn key_event(key: &str, down: bool, flags: u64) -> CFRetained<CGEvent> {
+        let event = CGEvent::new_keyboard_event(None, combo(key).key.raw(), down).unwrap();
+        CGEvent::set_flags(Some(&event), CGEventFlags(flags));
+        event
+    }
+
+    fn repeat_event(key: &str, flags: u64) -> CFRetained<CGEvent> {
+        let event = key_event(key, true, flags);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::KeyboardEventAutorepeat, 1);
+        event
+    }
+
+    fn read(event: &CGEvent) -> (KeyCode, u64) {
+        (keycode(event), CGEvent::flags(Some(event)).0)
+    }
+
+    fn tap(rules: &str, config_path: PathBuf) -> Tap {
+        Tap {
+            remapper: Remapper::new(config::parse(rules).unwrap()),
+            config_path,
+            config_modified: None,
+            port: None,
+        }
+    }
+
+    fn press(tap: &mut Tap, key: &str) -> KeyCode {
+        let down = key_event(key, true, NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &down);
+        tap.handle(CGEventType::KeyUp, &key_event(key, false, NON_COALESCED));
+        keycode(&down)
+    }
+
+    #[test]
+    fn handle_rewrites_key_events_in_place() {
+        let rules = "[[rules]]\nfrom = \"ctrl+h\"\nto = \"up\"\n";
+        let mut tap = tap(rules, PathBuf::from("/nonexistent/key-remap/config.toml"));
+
+        let down = key_event("h", true, CTRL | LCTL | SHIFT | RSHIFT | NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &down);
+        let shift_up = SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED;
+        assert_eq!(read(&down), (combo("up").key, shift_up));
+
+        let repeat = repeat_event("h", SHIFT | RSHIFT | NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &repeat);
+        assert_eq!(read(&repeat), (combo("up").key, shift_up));
+
+        let up = key_event("h", false, NON_COALESCED);
+        tap.handle(CGEventType::KeyUp, &up);
+        assert_eq!(read(&up), (combo("up").key, shift_up));
+
+        let other = key_event("g", true, CTRL | LCTL);
+        tap.handle(CGEventType::KeyDown, &other);
+        assert_eq!(read(&other), (combo("g").key, CTRL | LCTL));
+    }
+
+    #[test]
+    fn handle_passes_autorepeat_through_when_the_first_key_down_passed_through() {
+        let rules = "[[rules]]\nfrom = \"ctrl+h\"\nto = \"backspace\"\n";
+        let mut tap = tap(rules, PathBuf::from("/nonexistent/key-remap/config.toml"));
+
+        let down = key_event("h", true, NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &down);
+        assert_eq!(read(&down), (combo("h").key, NON_COALESCED));
+
+        let repeat = repeat_event("h", CTRL | LCTL | NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &repeat);
+        assert_eq!(read(&repeat), (combo("h").key, CTRL | LCTL | NON_COALESCED));
+
+        let up = key_event("h", false, CTRL | LCTL | NON_COALESCED);
+        tap.handle(CGEventType::KeyUp, &up);
+        assert_eq!(read(&up), (combo("h").key, CTRL | LCTL | NON_COALESCED));
+    }
+
+    #[test]
+    fn handle_reloads_a_changed_config_and_keeps_rules_on_error() {
+        let dir = std::env::temp_dir().join(format!("key-remap-reload-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let write = |text: &str, secs: u64| {
+            fs::write(&path, text).unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        let mut tap = tap("", path.clone());
+
+        write("[[rules]]\nfrom = \"escape\"\nto = \"tab\"\n", 1_000);
+        assert_eq!(press(&mut tap, "escape"), combo("tab").key);
+
+        write("[[rules]]\nfrom = \"escape\"\nto = \"tabb\"\n", 2_000);
+        assert_eq!(press(&mut tap, "escape"), combo("tab").key);
+
+        write("[[rules]]\nfrom = \"escape\"\nto = \"left\"\n", 3_000);
+        assert_eq!(press(&mut tap, "escape"), combo("left").key);
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(press(&mut tap, "escape"), combo("left").key);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

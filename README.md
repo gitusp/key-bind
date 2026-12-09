@@ -191,4 +191,4 @@ launchctl bootout gui/$(id -u)/io.github.gitusp.key-remap
 
 ## Test
 
-`cargo test` runs the unit tests. `scripts/e2e.sh` types into a TextEdit document through key-remap and checks the text. It needs Accessibility permission for the terminal, and it takes focus for a few seconds.
+`cargo test` runs the unit tests. `scripts/e2e.sh` starts key-remap with a test config, posts tagged key events, and checks the events that come out of key-remap. A second event tap reads and drops the tagged events, so no app receives them and the script does not take focus. The terminal that runs the script needs Accessibility permission.

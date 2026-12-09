@@ -87,6 +87,11 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("loaded {} rules from {}", rules.len(), path.display());
+    eprintln!(
+        "loaded {} rule{} from {}",
+        rules.len(),
+        if rules.len() == 1 { "" } else { "s" },
+        path.display()
+    );
     macos::run(path, modified, rules)
 }

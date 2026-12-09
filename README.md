@@ -119,7 +119,7 @@ Held modifiers that the winning rule does not name pass through to the output. W
 
 key-remap never matches its own output against the rules. Two rules that swap escape and tab therefore work together, and a key does not pass through two rules.
 
-A remapped key stays remapped until you release it. Autorepeat sends the same combination, and the key release goes out as the same key, even if you release a modifier first.
+key-remap decides what a key press sends when the key first goes down. Autorepeat repeats that decision. A key that passed through keeps passing through while it repeats, even if you press a modifier, and a remapped key keeps sending the same combination. The key release goes out as the same key as the press, even if you release a modifier first.
 
 ## Find an app's bundle id
 

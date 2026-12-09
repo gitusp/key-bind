@@ -21,16 +21,14 @@ impl Remapper {
         self.rules = rules;
     }
 
-    /// Returns the combo to send instead of `key`, or `None` to pass the event through.
+    /// Decides a first key down. Returns the combo to send instead of `key`, or `None` to pass
+    /// the event through.
     pub fn key_down(
         &mut self,
         key: KeyCode,
         pressed: Modifiers,
         frontmost: impl FnOnce() -> Option<String>,
     ) -> Option<Combo> {
-        if let Some(&combo) = self.held.get(&key) {
-            return Some(combo);
-        }
         let candidates: Vec<&Rule> = self
             .rules
             .iter()
@@ -41,16 +39,26 @@ impl Remapper {
         } else {
             None
         };
-        let rule = candidates
+        let Some(rule) = candidates
             .into_iter()
             .filter(|rule| allows(&rule.apps, app.as_deref()))
-            .min_by_key(|rule| Reverse(rule.from.mods.count()))?;
+            .min_by_key(|rule| Reverse(rule.from.mods.count()))
+        else {
+            self.held.remove(&key);
+            return None;
+        };
         let combo = Combo {
             mods: rule.to.mods.union(pressed.difference(rule.from.mods)),
             key: rule.to.key,
         };
         self.held.insert(key, combo);
         Some(combo)
+    }
+
+    /// Returns the combo sent for the key down that `key` repeats, or `None` to pass the event
+    /// through.
+    pub fn key_repeat(&self, key: KeyCode) -> Option<Combo> {
+        self.held.get(&key).copied()
     }
 
     /// Returns the combo sent for the matching key down, or `None` to pass the event through.
@@ -255,16 +263,31 @@ mod tests {
     }
 
     #[test]
-    fn autorepeat_reuses_the_stored_combo() {
+    fn autorepeat_repeats_the_remapped_combo() {
         let mut r = Remapper::new(vec![rule("ctrl+h", "backspace")]);
+        assert_eq!(down(&mut r, "shift+ctrl+h"), Some(combo("shift+backspace")));
+        assert_eq!(r.key_repeat(key("h")), Some(combo("shift+backspace")));
+        assert_eq!(r.key_repeat(key("h")), Some(combo("shift+backspace")));
+        assert_eq!(r.key_up(key("h")), Some(combo("shift+backspace")));
+    }
+
+    #[test]
+    fn autorepeat_of_a_passed_through_key_passes_through() {
+        let mut r = Remapper::new(vec![rule("ctrl+h", "backspace")]);
+        assert_eq!(down(&mut r, "h"), None);
+        assert_eq!(r.key_repeat(key("h")), None);
+        assert_eq!(r.key_up(key("h")), None);
+    }
+
+    #[test]
+    fn first_key_down_decides_again_after_a_lost_key_up() {
+        let mut r = Remapper::new(vec![rule("ctrl+h", "backspace")]);
+        assert_eq!(down(&mut r, "shift+ctrl+h"), Some(combo("shift+backspace")));
         assert_eq!(down(&mut r, "ctrl+h"), Some(combo("backspace")));
-        assert_eq!(down(&mut r, "h"), Some(combo("backspace")));
-        assert_eq!(
-            r.key_down(key("h"), Modifiers::CTRL, || panic!(
-                "re-matched a held key"
-            )),
-            Some(combo("backspace"))
-        );
+        assert_eq!(r.key_repeat(key("h")), Some(combo("backspace")));
+        assert_eq!(down(&mut r, "h"), None);
+        assert_eq!(r.key_repeat(key("h")), None);
+        assert_eq!(r.key_up(key("h")), None);
     }
 
     #[test]
@@ -272,7 +295,7 @@ mod tests {
         let mut r = Remapper::new(vec![rule("escape", "tab")]);
         assert_eq!(down(&mut r, "escape"), Some(combo("tab")));
         r.set_rules(vec![rule("ctrl+h", "backspace")]);
-        assert_eq!(down(&mut r, "escape"), Some(combo("tab")));
+        assert_eq!(r.key_repeat(key("escape")), Some(combo("tab")));
         assert_eq!(r.key_up(key("escape")), Some(combo("tab")));
         assert_eq!(down(&mut r, "escape"), None);
         assert_eq!(down(&mut r, "ctrl+h"), Some(combo("backspace")));

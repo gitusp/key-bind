@@ -78,12 +78,19 @@ impl Tap {
     fn handle(&mut self, event_type: CGEventType, event: &CGEvent) {
         match event_type {
             CGEventType::KeyDown => {
-                self.reload_if_changed();
-                let pressed = modifiers_from_flags(CGEvent::flags(Some(event)).0);
-                if let Some(combo) =
-                    self.remapper
-                        .key_down(keycode(event), pressed, frontmost_bundle_id)
-                {
+                let key = keycode(event);
+                let autorepeat = CGEvent::integer_value_field(
+                    Some(event),
+                    CGEventField::KeyboardEventAutorepeat,
+                );
+                let combo = if autorepeat != 0 {
+                    self.remapper.key_repeat(key)
+                } else {
+                    self.reload_if_changed();
+                    let pressed = modifiers_from_flags(CGEvent::flags(Some(event)).0);
+                    self.remapper.key_down(key, pressed, frontmost_bundle_id)
+                };
+                if let Some(combo) = combo {
                     rewrite(event, combo);
                 }
             }
@@ -110,7 +117,11 @@ impl Tap {
         let path = self.config_path.display();
         match config::load(&self.config_path) {
             Ok(rules) => {
-                eprintln!("reloaded {} rules from {path}", rules.len());
+                eprintln!(
+                    "reloaded {} rule{} from {path}",
+                    rules.len(),
+                    if rules.len() == 1 { "" } else { "s" }
+                );
                 self.remapper.set_rules(rules);
             }
             Err(err) => eprintln!("key-remap: kept the previous rules. {path}: {err}"),
@@ -313,6 +324,12 @@ mod tests {
         event
     }
 
+    fn repeat_event(key: &str, flags: u64) -> CFRetained<CGEvent> {
+        let event = key_event(key, true, flags);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::KeyboardEventAutorepeat, 1);
+        event
+    }
+
     fn read(event: &CGEvent) -> (KeyCode, u64) {
         (keycode(event), CGEvent::flags(Some(event)).0)
     }
@@ -344,6 +361,10 @@ mod tests {
         let shift_up = SHIFT | LSHIFT | FN | NUMPAD | NON_COALESCED;
         assert_eq!(read(&down), (combo("up").key, shift_up));
 
+        let repeat = repeat_event("h", SHIFT | RSHIFT | NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &repeat);
+        assert_eq!(read(&repeat), (combo("up").key, shift_up));
+
         let up = key_event("h", false, NON_COALESCED);
         tap.handle(CGEventType::KeyUp, &up);
         assert_eq!(read(&up), (combo("up").key, shift_up));
@@ -351,6 +372,24 @@ mod tests {
         let other = key_event("g", true, CTRL | LCTL);
         tap.handle(CGEventType::KeyDown, &other);
         assert_eq!(read(&other), (combo("g").key, CTRL | LCTL));
+    }
+
+    #[test]
+    fn handle_passes_autorepeat_through_when_the_first_key_down_passed_through() {
+        let rules = "[[rules]]\nfrom = \"ctrl+h\"\nto = \"backspace\"\n";
+        let mut tap = tap(rules, PathBuf::from("/nonexistent/key-remap/config.toml"));
+
+        let down = key_event("h", true, NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &down);
+        assert_eq!(read(&down), (combo("h").key, NON_COALESCED));
+
+        let repeat = repeat_event("h", CTRL | LCTL | NON_COALESCED);
+        tap.handle(CGEventType::KeyDown, &repeat);
+        assert_eq!(read(&repeat), (combo("h").key, CTRL | LCTL | NON_COALESCED));
+
+        let up = key_event("h", false, CTRL | LCTL | NON_COALESCED);
+        tap.handle(CGEventType::KeyUp, &up);
+        assert_eq!(read(&up), (combo("h").key, CTRL | LCTL | NON_COALESCED));
     }
 
     #[test]

@@ -23,16 +23,46 @@ use crate::remap::Remapper;
 const SECONDARY_FN: u64 = CGEventFlags::MaskSecondaryFn.0;
 const NUMERIC_PAD: u64 = CGEventFlags::MaskNumericPad.0;
 
-/// Each modifier's generic mask and the device bit of its left-hand key.
+const NX_DEVICELCTLKEYMASK: u64 = 0x1;
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x2;
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x4;
+const NX_DEVICELCMDKEYMASK: u64 = 0x8;
+const NX_DEVICERCMDKEYMASK: u64 = 0x10;
+const NX_DEVICELALTKEYMASK: u64 = 0x20;
+const NX_DEVICERALTKEYMASK: u64 = 0x40;
+const NX_DEVICERCTLKEYMASK: u64 = 0x2000;
+
 const MODIFIER_FLAGS: [(Modifiers, u64, u64); 4] = [
-    (Modifiers::SHIFT, CGEventFlags::MaskShift.0, 0x2),
-    (Modifiers::CTRL, CGEventFlags::MaskControl.0, 0x1),
-    (Modifiers::OPT, CGEventFlags::MaskAlternate.0, 0x20),
-    (Modifiers::CMD, CGEventFlags::MaskCommand.0, 0x8),
+    (
+        Modifiers::SHIFT,
+        CGEventFlags::MaskShift.0,
+        NX_DEVICELSHIFTKEYMASK,
+    ),
+    (
+        Modifiers::CTRL,
+        CGEventFlags::MaskControl.0,
+        NX_DEVICELCTLKEYMASK,
+    ),
+    (
+        Modifiers::OPT,
+        CGEventFlags::MaskAlternate.0,
+        NX_DEVICELALTKEYMASK,
+    ),
+    (
+        Modifiers::CMD,
+        CGEventFlags::MaskCommand.0,
+        NX_DEVICELCMDKEYMASK,
+    ),
 ];
 
-/// Left and right control, shift, command, and option.
-const DEVICE_MODIFIER_BITS: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
+const DEVICE_MODIFIER_BITS: u64 = NX_DEVICELCTLKEYMASK
+    | NX_DEVICELSHIFTKEYMASK
+    | NX_DEVICERSHIFTKEYMASK
+    | NX_DEVICELCMDKEYMASK
+    | NX_DEVICERCMDKEYMASK
+    | NX_DEVICELALTKEYMASK
+    | NX_DEVICERALTKEYMASK
+    | NX_DEVICERCTLKEYMASK;
 
 const PERMISSION_HELP: &str = "\
 key-remap: this process is not trusted for Accessibility, so it cannot remap keys.
@@ -343,7 +373,6 @@ mod tests {
         }
     }
 
-    /// Sends a key down and a key up through the tap and returns the key the down became.
     fn press(tap: &mut Tap, key: &str) -> KeyCode {
         let down = key_event(key, true, NON_COALESCED);
         tap.handle(CGEventType::KeyDown, &down);

@@ -1,8 +1,4 @@
 #!/bin/bash
-# End-to-end check: key-remap rewrites synthetic key events typed into TextEdit.
-#
-# The terminal that runs this script needs Accessibility permission. The
-# script opens a TextEdit document and takes focus for a few seconds.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -67,8 +63,6 @@ to = "b"
 except = ["com.apple.TextEdit"]
 EOF
 
-# Posts each argument, such as "ctrl+h", as a key down and key up at the HID tap.
-# With no arguments it only checks the Accessibility permission.
 cat >"$work/post.swift" <<'EOF'
 import ApplicationServices
 import Foundation
@@ -115,7 +109,6 @@ frontmost_is_textedit() {
 wait_for frontmost_is_textedit || fail "TextEdit did not become the frontmost app"
 sleep 0.5
 
-# Types the given combos, then checks the document text.
 expect_after() {
 	local expected=$1 description=$2
 	shift 2

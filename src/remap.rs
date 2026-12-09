@@ -21,8 +21,6 @@ impl Remapper {
         self.rules = rules;
     }
 
-    /// Decides a first key down. Returns the combo to send instead of `key`, or `None` to pass
-    /// the event through.
     pub fn key_down(
         &mut self,
         key: KeyCode,
@@ -55,13 +53,10 @@ impl Remapper {
         Some(combo)
     }
 
-    /// Returns the combo sent for the key down that `key` repeats, or `None` to pass the event
-    /// through.
     pub fn key_repeat(&self, key: KeyCode) -> Option<Combo> {
         self.held.get(&key).copied()
     }
 
-    /// Returns the combo sent for the matching key down, or `None` to pass the event through.
     pub fn key_up(&mut self, key: KeyCode) -> Option<Combo> {
         self.held.remove(&key)
     }

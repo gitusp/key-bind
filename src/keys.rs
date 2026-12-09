@@ -20,7 +20,6 @@ impl KeyCode {
     }
 }
 
-/// Which extra flags the keyboard hardware sets on events for this key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyKind {
     Plain,

@@ -21,7 +21,14 @@ Open **System Settings > Privacy & Security > Accessibility** and turn on the ap
 - When you start key-bind from a terminal, turn on the terminal app.
 - When launchd starts key-bind at login, turn on the `key-bind` binary itself.
 
-A grant on the `key-bind` binary applies only to that exact build. After you rebuild or reinstall key-bind, the old grant no longer applies. Remove the `key-bind` entry from the list, add the new binary, and restart key-bind.
+If key-bind loses the permission while it runs, for example because you remove or turn off its entry, macOS stops all key input until key-bind exits. Change the list only while key-bind is stopped.
+
+A grant on the `key-bind` binary applies only to that exact build. After you rebuild or reinstall key-bind, the old grant no longer applies. To rebuild or reinstall key-bind:
+
+1. Stop key-bind. When launchd runs it, run `launchctl bootout gui/$(id -u)/io.github.gitusp.key-bind`.
+2. Rebuild or reinstall key-bind.
+3. Remove the `key-bind` entry from the list, and add the new binary.
+4. Start key-bind. When launchd runs it, run the `launchctl bootstrap` command in [Run at login](#run-at-login).
 
 ## Write the config file
 
@@ -194,11 +201,21 @@ launchd does not set `XDG_CONFIG_HOME`, so the agent reads `~/.config/key-bind/c
 
 key-bind writes startup messages, reloads, and errors to the log file. It never logs the keys you type.
 
-After a reinstall, grant the permission again, then restart the agent:
+To reinstall key-bind:
 
-```sh
-launchctl kickstart -k gui/$(id -u)/io.github.gitusp.key-bind
-```
+1. Stop the agent:
+
+   ```sh
+   launchctl bootout gui/$(id -u)/io.github.gitusp.key-bind
+   ```
+
+2. Reinstall key-bind.
+3. Remove the `key-bind` entry from the Accessibility list, and add the new binary.
+4. Start the agent:
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.gitusp.key-bind.plist
+   ```
 
 To stop the agent and keep it from starting at login:
 

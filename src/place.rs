@@ -1,7 +1,4 @@
-use serde::Deserialize;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {
     Left,
     Right,

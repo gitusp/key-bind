@@ -1,16 +1,13 @@
 [package]
-name = "key-bind"
+name = "place"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal key bindings for macOS that remap keys and place windows, configured with a TOML file"
+description = "A one-shot macOS command that puts the focused window on half of its screen"
 license = "MIT"
-repository = "https://github.com/gitusp/key-bind"
+repository = "https://github.com/gitusp/place"
 
 [dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "NSScreen", "libc"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "AXValue", "libc"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "CFMachPort", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
-serde = { version = "1.0.230", features = ["derive"] }
-toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFCGTypes"] }

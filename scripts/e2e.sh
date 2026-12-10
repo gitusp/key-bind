@@ -2,12 +2,13 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/key-bind-e2e.XXXXXX")
-bind_pid=""
+place="$repo/target/debug/place"
+work=$(mktemp -d "${TMPDIR:-/tmp}/place-e2e.XXXXXX")
+window_pid=""
 
 cleanup() {
-	if [[ -n $bind_pid ]]; then
-		kill "$bind_pid" 2>/dev/null || true
+	if [[ -n $window_pid ]]; then
+		kill "$window_pid" 2>/dev/null || true
 	fi
 	rm -rf "$work"
 }
@@ -18,76 +19,14 @@ fail() {
 	exit 1
 }
 
-cat >"$work/observe.swift" <<'EOF'
-import ApplicationServices
-import Foundation
-
-guard AXIsProcessTrusted() else {
-    FileHandle.standardError.write(Data("not trusted for Accessibility\n".utf8))
-    exit(3)
-}
-let tag: Int64 = 0x6b72_6532
-let keys: [String: CGKeyCode] = [
-    "a": 0, "h": 4, "x": 7, "b": 11, "q": 12, "w": 13, "tab": 48, "delete": 51, "escape": 53,
-]
-let modifiers: [(String, CGEventFlags)] = [
-    ("cmd", .maskCommand), ("ctrl", .maskControl), ("opt", .maskAlternate), ("shift", .maskShift),
-]
-
-let expected = 2 * (CommandLine.arguments.count - 1)
-var seen = 0
-
-let callback: CGEventTapCallBack = { _, type, event, _ in
-    guard event.getIntegerValueField(.eventSourceUserData) == tag else {
-        return Unmanaged.passUnretained(event)
-    }
-    let code = event.getIntegerValueField(.keyboardEventKeycode)
-    let name = keys.first { Int64($0.value) == code }?.key ?? String(code)
-    let held = modifiers.filter { event.flags.contains($0.1) }.map(\.0)
-    print(type == .keyDown ? "down" : "up", ([name] + held).joined(separator: "+"))
-    seen += 1
-    if seen == expected {
-        fflush(stdout)
-        exit(0)
-    }
-    return nil
-}
-
-let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
-guard let tap = CGEvent.tapCreate(
-    tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-    eventsOfInterest: CGEventMask(mask), callback: callback, userInfo: nil)
-else { exit(4) }
-CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-CGEvent.tapEnable(tap: tap, enable: true)
-
-let source = CGEventSource(stateID: .hidSystemState)
-DispatchQueue.main.async {
-    for combo in CommandLine.arguments.dropFirst() {
-        var names = combo.split(separator: "+").map(String.init)
-        let key = keys[names.removeLast()]!
-        let flags = CGEventFlags(modifiers.filter { names.contains($0.0) }.map(\.1))
-        for down in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)!
-            event.flags = flags
-            event.setIntegerValueField(.eventSourceUserData, value: tag)
-            event.post(tap: .cghidEventTap)
-        }
-    }
-}
-DispatchQueue.main.asyncAfter(deadline: .now() + (expected == 0 ? 0 : 3)) {
-    fflush(stdout)
-    exit(expected == 0 ? 0 : 5)
-}
-CFRunLoopRun()
-EOF
-
-cat >"$work/place.swift" <<'EOF'
+# place runs from this script, as it would from Karabiner-Elements, so the
+# window app learns from requests on stdin when to check its frame.
+cat >"$work/window.swift" <<'EOF'
 import AppKit
 
-let tag: Int64 = 0x6b72_6532
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
+let pid = ProcessInfo.processInfo.processIdentifier
 let previous = NSWorkspace.shared.frontmostApplication
 let visible = NSScreen.screens[0].visibleFrame
 let window = NSWindow(
@@ -96,15 +35,19 @@ let window = NSWindow(
 let leftHalf = NSRect(
     x: visible.minX, y: visible.minY,
     width: (visible.minX + visible.width / 2).rounded(.down) - visible.minX, height: visible.height)
-let checks: [(String, CGKeyCode, NSRect)] = [
-    ("opt+left places the window on the left half", 123, leftHalf),
-    ("opt+enter fills the screen", 36, visible),
-]
+let clock = ContinuousClock()
+var focused = clock.now
+
+func reply(_ line: String) {
+    print(line)
+    fflush(stdout)
+}
 
 func finish(_ status: Int32, _ message: String? = nil) -> Never {
-    if let message { print(message) }
-    fflush(stdout)
+    if let message { reply(message) }
     previous?.activate()
+    let held = clock.now - focused
+    reply("focus: \(held.components.seconds * 1000 + held.components.attoseconds / 1_000_000_000_000_000) ms")
     exit(status)
 }
 
@@ -112,14 +55,8 @@ func near(_ a: NSRect, _ b: NSRect) -> Bool {
     [a.minX - b.minX, a.minY - b.minY, a.width - b.width, a.height - b.height].allSatisfy { abs($0) <= 1 }
 }
 
-func post(_ key: CGKeyCode) {
-    let source = CGEventSource(stateID: .hidSystemState)
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)!
-        event.flags = .maskAlternate
-        event.setIntegerValueField(.eventSourceUserData, value: tag)
-        event.post(tap: .cghidEventTap)
-    }
+func isFrontmost() -> Bool {
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
 }
 
 func wait(until done: () -> Bool) async -> Bool {
@@ -129,96 +66,102 @@ func wait(until done: () -> Bool) async -> Bool {
     return done()
 }
 
+@MainActor
+func expect(_ expected: NSRect, _ description: String) async {
+    guard await wait(until: { near(window.frame, expected) })
+    else { finish(1, "fail: \(description): expected \(expected), got \(window.frame)") }
+    reply("ok: \(description)")
+}
+
 Task { @MainActor in
+    focused = clock.now
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
-    let pid = ProcessInfo.processInfo.processIdentifier
-    guard await wait(until: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid })
-    else { finish(1, "the window app did not become frontmost") }
-    // key-bind learns the frontmost app from its own NSWorkspace, which can
-    // lag this one. A key that arrives first would place the previous app's window.
-    try? await Task.sleep(for: .milliseconds(100))
-    for (description, key, expected) in checks {
-        post(key)
-        guard await wait(until: { near(window.frame, expected) })
-        else { finish(1, "\(description): expected \(expected), got \(window.frame)") }
-        print("ok: \(description)")
+    guard await wait(until: isFrontmost)
+    else { finish(1, "fail: the window app did not become frontmost") }
+    reply("ok: the window app is frontmost")
+    do {
+        for try await request in FileHandle.standardInput.bytes.lines {
+            switch request {
+            case "left":
+                await expect(leftHalf, "place left puts the window on the left half")
+            case "fill":
+                await expect(visible, "place fill makes the window fill the screen")
+            case "hide":
+                window.orderOut(nil)
+                guard await wait(until: { !window.isVisible }), isFrontmost()
+                else { finish(1, "fail: the window app lost focus when it hid its window") }
+                reply("ok: the window app is frontmost with no window")
+            default:
+                finish(1, "fail: unknown request \(request)")
+            }
+        }
+    } catch {
+        finish(1, "fail: cannot read a request: \(error)")
     }
     finish(0)
 }
 app.run()
 EOF
 
-echo "e2e: compiling the key observer and the window app"
-/usr/bin/swiftc -O -o "$work/observe" "$work/observe.swift"
-/usr/bin/swiftc -O -o "$work/place" "$work/place.swift"
-"$work/observe" >/dev/null ||
-	fail "grant Accessibility to this terminal app in System Settings > Privacy & Security > Accessibility, then run the script again"
+echo "e2e: compiling the window app"
+/usr/bin/swiftc -O -o "$work/window" "$work/window.swift"
+echo "e2e: building place"
+cargo build --quiet --manifest-path "$repo/Cargo.toml"
 
-expect() {
-	local description=$1 input=$2 expected=$3 actual
-	actual=$("$work/observe" "$input" | paste -sd' ' -)
-	[[ $actual == "$expected" ]] || fail "$description: expected '$expected', got '$actual'"
-	echo "e2e: ok: $description"
+run() {
+	status=0
+	"$place" "$@" >"$work/out" 2>"$work/err" || status=$?
 }
 
-expect "without key-bind, ctrl+h arrives unchanged" ctrl+h "down h+ctrl up h+ctrl"
-
-frontmost=$(osascript -e 'id of application (path to frontmost application as text)')
-mkdir -p "$work/config/key-bind"
-cat >"$work/config/key-bind/config.toml" <<EOF
-[[rules]]
-from = "ctrl+h"
-to = "delete"
-
-[[rules]]
-from = "escape"
-to = "tab"
-
-[[rules]]
-from = "tab"
-to = "escape"
-
-[[rules]]
-from = "q"
-to = "w"
-only = ["$frontmost"]
-
-[[rules]]
-from = "a"
-to = "b"
-except = ["$frontmost"]
-
-[[rules]]
-from = "opt+left"
-place = "left"
-
-[[rules]]
-from = "opt+enter"
-place = "fill"
-EOF
-
-echo "e2e: building key-bind"
-cargo build --quiet --manifest-path "$repo/Cargo.toml"
-XDG_CONFIG_HOME="$work/config" "$repo/target/debug/key-bind" 2>"$work/key-bind.log" &
-bind_pid=$!
-for _ in {1..50}; do
-	grep -q '^loaded 7 rules' "$work/key-bind.log" && break
-	sleep 0.1
+for args in "" "lft" "left right"; do
+	# Word splitting turns each entry into its argument list.
+	# shellcheck disable=SC2086
+	run $args
+	[[ $status == 2 ]] || fail "place $args exited with $status, not 2"
+	[[ ! -s $work/out ]] || fail "place $args printed to stdout: $(cat "$work/out")"
+	grep -q '^usage: place <left|right|top|bottom|fill>$' "$work/err" ||
+		fail "place $args did not print the usage: $(cat "$work/err")"
 done
-grep -q '^loaded 7 rules' "$work/key-bind.log" || fail "key-bind did not load the config: $(cat "$work/key-bind.log")"
-sleep 0.5
+echo "e2e: ok: a missing, unknown, or extra argument prints the usage and exits with 2"
 
-expect "ctrl+h becomes delete" ctrl+h "down delete up delete"
-expect "escape becomes tab" escape "down tab up tab"
-expect "tab becomes escape" tab "down escape up escape"
-expect "held shift passes through" shift+escape "down tab+shift up tab+shift"
-expect "an only rule for the frontmost app fires" q "down w up w"
-expect "an except rule for the frontmost app does not fire" a "down a up a"
-expect "an unmatched key passes through" x "down x up x"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml")
+run --version
+[[ $status == 0 && $(cat "$work/out") == "place $version" ]] ||
+	fail "place --version exited with $status and printed: $(cat "$work/out" "$work/err")"
+echo "e2e: ok: place --version prints place $version"
 
-window_checks=$("$work/place") || fail "${window_checks##*$'\n'}"
-sed 's/^/e2e: /' <<<"$window_checks"
+mkfifo "$work/requests" "$work/replies"
+"$work/window" <"$work/requests" >"$work/replies" &
+window_pid=$!
+exec 3>"$work/requests" 4<"$work/replies"
 
-kill -0 "$bind_pid" 2>/dev/null || fail "key-bind exited: $(cat "$work/key-bind.log")"
+expect_reply() {
+	local reply
+	read -r -t 5 reply <&4 || fail "the window app did not reply"
+	[[ $reply == ok:* ]] || fail "${reply#fail: }"
+	echo "e2e: $reply"
+}
+
+expect_reply
+for where in left fill; do
+	run "$where"
+	[[ $status == 0 && ! -s $work/err ]] || fail "place $where exited with $status: $(cat "$work/err")"
+	echo "$where" >&3
+	expect_reply
+done
+
+echo hide >&3
+expect_reply
+run left
+[[ $status == 1 && $(cat "$work/err") == "place: the frontmost app has no focused window" ]] ||
+	fail "place left with no window exited with $status and printed: $(cat "$work/err")"
+echo "e2e: ok: place left exits with 1 when the frontmost app has no window"
+
+exec 3>&-
+read -r -t 5 focus <&4 || fail "the window app did not report its focus time"
+wait "$window_pid" || fail "the window app exited with $?"
+window_pid=""
+echo "e2e: the window app held focus for ${focus#focus: }"
+
 echo "e2e: all checks passed"

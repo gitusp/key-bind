@@ -36,11 +36,12 @@ The screen is the one that holds the center of the window. If no screen holds th
 
 `place` moves windows through the Accessibility API, so it needs Accessibility permission. If the permission is missing, `place` prints where to grant it and exits with status 1.
 
-Open **System Settings > Privacy & Security > Accessibility**. Turn on the app that runs `place`. When you run `place` from a terminal, turn on the terminal app.
+macOS checks the app that runs `place`, not the `place` binary. Open **System Settings > Privacy & Security > Accessibility** and turn on that app:
 
-<!-- TODO(karabiner-permission) -->
+- When you run `place` from a terminal, turn on the terminal app.
+- When Karabiner-Elements runs `place`, turn on **Karabiner-Console-User-Server**. That process runs every `shell_command`, so every shell command in your Karabiner rules gets Accessibility permission too.
 
-A grant on the `place` binary applies only to that exact build. After you rebuild or reinstall `place`, the old grant no longer applies. Remove the old `place` entry from the list. Then add the new binary.
+The grant belongs to that app, so it still applies after you rebuild or reinstall `place`.
 
 ## Bind keys with Karabiner-Elements
 

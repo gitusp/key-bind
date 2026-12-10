@@ -4,13 +4,8 @@ use std::ptr::{self, NonNull};
 use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSScreen, NSWorkspace};
-use objc2_application_services::{
-    AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
-    kAXTrustedCheckOptionPrompt,
-};
-use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
-};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 
 use crate::place::{self, Place, Rect, Screen};
 
@@ -41,21 +36,19 @@ impl fmt::Display for Error {
 }
 
 pub fn place_focused_window(mtm: MainThreadMarker, place: Place) -> Result<(), Error> {
-    if !is_trusted_with_prompt() {
-        return Err(Error::NotTrusted);
-    }
     let pid = frontmost_pid().ok_or(Error::NoFrontmostApp)?;
     // SAFETY: AXUIElementCreateSystemWide has no preconditions.
     let system_wide = unsafe { AXUIElement::new_system_wide() };
     // A hung app blocks each AX call until this timeout, 6 s by default. Set on
     // the system-wide element, it applies to every element of this process.
     // SAFETY: the element is valid, and the timeout is positive.
-    let code = unsafe { system_wide.set_messaging_timeout(1.0) };
-    if code != AXError::Success {
-        eprintln!(
+    match unsafe { system_wide.set_messaging_timeout(1.0) } {
+        AXError::Success => {}
+        AXError::APIDisabled => return Err(Error::NotTrusted),
+        code => eprintln!(
             "place: cannot set the Accessibility timeout: AX error {}",
             code.0
-        );
+        ),
     }
     // SAFETY: AXUIElementCreateApplication accepts any pid.
     let app = unsafe { AXUIElement::new_application(pid) };
@@ -94,14 +87,6 @@ pub fn place_focused_window(mtm: MainThreadMarker, place: Place) -> Result<(), E
     write_attribute(&window, "AXSize", size)
 }
 
-fn is_trusted_with_prompt() -> bool {
-    // SAFETY: the static is a valid CFString provided by the framework.
-    let prompt = unsafe { kAXTrustedCheckOptionPrompt };
-    let options = CFDictionary::from_slices(&[prompt], &[CFBoolean::new(true)]);
-    // SAFETY: the options dictionary maps a CFString key to a CFBoolean, as documented.
-    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
-}
-
 fn frontmost_pid() -> Option<i32> {
     autoreleasepool(|_| {
         let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
@@ -131,11 +116,13 @@ fn rect(cg: CGRect) -> Rect {
     }
 }
 
+// Checking trust before each run cost up to 146 ms under Karabiner, so an
+// untrusted process learns it from the first AX call instead.
 fn ax_result(attribute: &'static str, code: AXError) -> Result<(), Error> {
-    if code == AXError::Success {
-        Ok(())
-    } else {
-        Err(Error::Ax(attribute, code))
+    match code {
+        AXError::Success => Ok(()),
+        AXError::APIDisabled => Err(Error::NotTrusted),
+        code => Err(Error::Ax(attribute, code)),
     }
 }
 

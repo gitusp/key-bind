@@ -34,7 +34,7 @@ The screen is the one that holds the center of the window. If no screen holds th
 
 ## Grant Accessibility permission
 
-`place` moves windows through the Accessibility API, so it needs Accessibility permission. If the permission is missing, `place` asks macOS to show a prompt, prints where to grant it, and exits with status 1.
+`place` moves windows through the Accessibility API, so it needs Accessibility permission. If the permission is missing, `place` prints where to grant it and exits with status 1.
 
 Open **System Settings > Privacy & Security > Accessibility**. Turn on the app that runs `place`. When you run `place` from a terminal, turn on the terminal app.
 
